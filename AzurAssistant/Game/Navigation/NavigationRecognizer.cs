@@ -109,6 +109,32 @@ public sealed class NavigationRecognizer : INavigationRecognizer, IDisposable
     public Task<NavigationObservation> ObserveAsync(FrameSnapshot frame, CancellationToken token) => ObserveAsync(frame, token, MapPlayerRead.Marker);
     public Task<NavigationObservation> ObserveTeleportAsync(FrameSnapshot frame, CancellationToken token) => ObserveAsync(frame, token, MapPlayerRead.None);
     public Task<NavigationObservation> ObserveMapAnchorAsync(FrameSnapshot frame, CancellationToken token) => ObserveAsync(frame, token, MapPlayerRead.GroundAnchor);
+    public Task<IReadOnlyList<TextRegion>> ReadMapTextAsync(FrameSnapshot frame, PixelRegion? region, CancellationToken token)
+        => _ocr.ReadAsync(frame, token, region: region, scale: 1, preprocessing: OcrPreprocessing.Original);
+
+    private static readonly PixelRegion WorldMapButtonOcrRegion = new(1680, 990, 220, 80);
+
+    private async Task<ClientPoint?> ResolveWorldMapButtonAsync(FrameSnapshot frame, CancellationToken token)
+    {
+        if (_templates.MatchWithCandidate(frame, "world-map-button", out var candidate) is { } strict)
+            return strict.Center;
+        if (FindTeleportButton(_templates, frame) is not null
+            || _templates.Match(frame, "map-filter-heading") is not null)
+            return null;
+        if (candidate.Score >= 0.62)
+            return candidate.Center;
+        if (frame.DeferIfObscured(WorldMapButtonOcrRegion.X, WorldMapButtonOcrRegion.Y,
+            WorldMapButtonOcrRegion.Width, WorldMapButtonOcrRegion.Height))
+            return null;
+        var texts = await _ocr.ReadAsync(frame, token, region: WorldMapButtonOcrRegion,
+            scale: 1, preprocessing: OcrPreprocessing.Original);
+        foreach (var item in texts)
+        {
+            if (string.Concat(item.Text.Where(c => !char.IsWhiteSpace(c))).Contains("世界地图", StringComparison.Ordinal))
+                return new ClientPoint((int)Math.Round(item.X + item.Width / 2), (int)Math.Round(item.Y + item.Height / 2));
+        }
+        return null;
+    }
 
     public async Task<NavigationObservation> ObserveHomePortalAsync(FrameSnapshot frame, CancellationToken token)
     {
@@ -232,13 +258,18 @@ public sealed class NavigationRecognizer : INavigationRecognizer, IDisposable
             // Teleport selection needs the map transform and named target, not a scan for the player's outline.
             var marker = playerRead == MapPlayerRead.None ? null : FindPlayerMarker(frame);
             var registration = Register(frame, false, marker?.Point, token);
-            var world = _templates.Match(frame, "world-map-button")?.Center;
             if (registration is null)
             {
                 var overlap = await ReadOverlapAsync(frame, token);
-                return new(frame, overlap.Point is null ? NavigationPage.OtherMap : NavigationPage.OverlapChoices,
-                    OverlapChoice: overlap.Point, SelectedName: overlap.Name,
-                    Diagnostic: "已进入地区地图，但可见地形或缩放不足以定位；请检查当前视口是否在未探索区域", WorldMapButton: world);
+                if (overlap.Point is not null)
+                    return new(frame, NavigationPage.OverlapChoices,
+                        OverlapChoice: overlap.Point, SelectedName: overlap.Name,
+                        Diagnostic: "已进入地区地图，但可见地形或缩放不足以定位；请检查当前视口是否在未探索区域",
+                        WorldMapButton: _templates.Match(frame, "world-map-button")?.Center);
+                var otherWorld = await ResolveWorldMapButtonAsync(frame, token);
+                return new(frame, NavigationPage.OtherMap,
+                    Diagnostic: "已进入地区地图，但可见地形或缩放不足以定位；请检查当前视口是否在未探索区域",
+                    WorldMapButton: otherWorld);
             }
             var (map, match) = registration.Value;
             double? facing = marker?.ImageAngle is { } angle
@@ -254,7 +285,8 @@ public sealed class NavigationRecognizer : INavigationRecognizer, IDisposable
             {
                 var titles = map.Teleports.Where(t => !t.UsesHomePortal && _templates.Match(frame, t.TitleTemplate) is not null).ToArray();
                 return new(frame, NavigationPage.TeleportDetail, position, match, TeleportButton: button.Center,
-                    SelectedName: titles.Length == 1 ? titles[0].Name : null, FacingDegrees: facing, Diagnostic: Describe(match), DisplayedMapId: map.Id);
+                    SelectedName: titles.Length == 1 ? titles[0].Name : null, FacingDegrees: facing, Diagnostic: Describe(match),
+                    DisplayedMapId: map.Id, PlayerMarker: marker?.Point);
             }
             var choice = await ReadOverlapAsync(frame, token);
             if (choice.Point is not null)
@@ -283,9 +315,10 @@ public sealed class NavigationRecognizer : INavigationRecognizer, IDisposable
                 }
                 else iconDiagnostic = "；目标尚未进入可点击范围";
             }
+            var world = await ResolveWorldMapButtonAsync(frame, token);
             return new(frame, NavigationPage.LocalMap, position, match, TeleportIcon: icon, FacingDegrees: facing, Diagnostic: Describe(match) + iconDiagnostic,
                 DisplayedMapId: map.Id, WorldMapButton: world, FilterButton: playerRead == MapPlayerRead.GroundAnchor && position is null
-                    ? _templates.Match(frame, "map-filter-button")?.Center : null);
+                    ? _templates.Match(frame, "map-filter-button")?.Center : null, PlayerMarker: marker?.Point);
         }
         var daily = playerRead == MapPlayerRead.GroundAnchor
             ? await _daily.ObserveWithCompactWorldEscAsync(frame, token)

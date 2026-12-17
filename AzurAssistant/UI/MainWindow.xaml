@@ -616,6 +616,9 @@
         <CheckBox x:Name="SmoothHumanizedModeOption" Style="{StaticResource FeatureOption}" IsChecked="{Binding SmoothHumanizedMode}" Margin="0,0,0,18">
          <StackPanel><TextBlock Text="顺滑拟人操控与加速导航" FontWeight="SemiBold"/><TextBlock Text="边飞边微调视角、途径点不断 W 衔接、120Hz 平滑镜头与贝塞尔鼠标、事件驱动上下坐骑" TextWrapping="Wrap" Foreground="{DynamicResource Muted}" FontSize="11" Margin="0,5,0,0"/></StackPanel>
         </CheckBox>
+        <CheckBox x:Name="SkipStuckWaypointOption" Style="{StaticResource FeatureOption}" IsChecked="{Binding SkipStuckWaypoint}" Margin="0,0,0,18">
+         <StackPanel><TextBlock Text="寻路遇到卡点自动跳过（继续下一点）" FontWeight="SemiBold"/><TextBlock Text="单个点位卡住或超时不中断整条路线，连续卡点或传送受阻自动跳至下一传送区段" TextWrapping="Wrap" Foreground="{DynamicResource Muted}" FontSize="11" Margin="0,5,0,0"/></StackPanel>
+        </CheckBox>
         <CheckBox x:Name="RandomInteractionDelayOption" Style="{StaticResource FeatureOption}" IsChecked="{Binding RandomInteractionDelay}" Margin="0,0,0,18">
          <StackPanel><TextBlock Text="随机延迟" FontWeight="SemiBold"/><TextBlock Text="一条龙每次交互前额外等待 0–100 毫秒" Foreground="{DynamicResource Muted}" FontSize="11" Margin="0,5,0,0"/></StackPanel>
         </CheckBox>

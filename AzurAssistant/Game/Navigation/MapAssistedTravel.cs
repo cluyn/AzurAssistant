@@ -47,7 +47,7 @@ internal sealed class MapAssistedTravel(TaskContext context, NavigationSession s
                     try { return (anchor, await session.LocateNearAnchorAsync(anchor, token)); }
                     catch (MinimapUnavailableException) { }
                 }
-                if (step >= 16) throw new NavigationException("小地图持续缺少地形，分段复核已达上限，已原地停止。");
+                if (step >= 16) throw new WaypointStuckException("小地图持续缺少地形，分段复核已达上限，已原地停止。");
 
                 if (stalled >= 2 && session.LandingDelay is { } landing && landing > TimeSpan.Zero)
                 {
@@ -186,7 +186,7 @@ internal sealed class MapAssistedTravel(TaskContext context, NavigationSession s
                     if (turnGain.HasValue && Math.Abs(nextError) >= Math.Abs(error) && remaining > ArrivalTolerance
                         && distance - remaining < 1)
                     {
-                        if (++poorTurns >= 3) throw new NavigationException("重新校准后多次转向仍未接近目标，已停止。");
+                        if (++poorTurns >= 3) throw new WaypointStuckException("重新校准后多次转向仍未接近目标，已停止。");
                         turnGain = null;
                         anchor = next;
                         context.Log("方向偏差未缩小，按最新位置重新校准转向");
@@ -204,7 +204,7 @@ internal sealed class MapAssistedTravel(TaskContext context, NavigationSession s
                         // A bounded forward step or jump can pass a close waypoint. Only re-approach
                         // after an independent map fix bounds the crossing, once per recovery.
                         if (correctedOvershoot || !PassedWaypoint(anchor.Position, next.Position, target))
-                            throw new NavigationException("大图复核发现短步远离目标，已停止。");
+                            throw new WaypointStuckException("大图复核发现短步远离目标，已停止。");
                         correctedOvershoot = true;
                         anchor = next;
                         progressReference = remaining;

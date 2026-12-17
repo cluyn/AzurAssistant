@@ -86,7 +86,7 @@ public sealed partial class NavigationSession
         double maximumDistance, CancellationToken token, Action<FrameSnapshot>? onMapShown = null,
         TimeSpan mapShownSettle = default, Func<NavigationObservation, CancellationToken, Task>? onMapAnchorReady = null)
         => ReadLocalAnchorAsync(origin, referenceFrame, maximumDistance, false, token, onMapShown: onMapShown,
-            mapShownSettle: mapShownSettle);
+            mapShownSettle: mapShownSettle, onMapAnchorReady: onMapAnchorReady);
 
     internal async Task<LocalMapAnchor> LocateOnLocalMapAsync(string mapId, FrameSnapshot referenceFrame, CancellationToken token,
         bool requireHeading = false)
@@ -135,7 +135,8 @@ public sealed partial class NavigationSession
 
     private async Task<LocalMapAnchor> ReadLocalAnchorAsync(MapPosition? origin, FrameSnapshot referenceFrame,
         double maximumDistance, bool resumed, CancellationToken token, string? expectedMapId = null,
-        Action<FrameSnapshot>? onMapShown = null, bool requireHeading = false, TimeSpan mapShownSettle = default)
+        Action<FrameSnapshot>? onMapShown = null, bool requireHeading = false, TimeSpan mapShownSettle = default,
+        Func<NavigationObservation, CancellationToken, Task>? onMapAnchorReady = null)
     {
         using var suspended = SuspendAmbientInput is { } suspend ? await suspend(token) : null;
         LocalizationInterrupted?.Invoke();
@@ -348,16 +349,55 @@ public sealed partial class NavigationSession
             }
 
             var current = anchor;
-            // Escape can close a retained detail panel first. Each press requires its own fresh, registered page.
-            for (var i = 0; i < 2; i++)
+            bool MapOpen(NavigationObservation o)
+            {
+                CheckMapEpoch(referenceFrame, generation, o.Frame);
+                return o.Page is NavigationPage.LocalMap or NavigationPage.TeleportDetail or NavigationPage.OtherMap;
+            }
+            if (onMapAnchorReady is not null)
+            {
+                budget.CancelAfter(TimeSpan.FromSeconds(24));
+                try { await onMapAnchorReady(anchor, ct); }
+                catch (OperationCanceledException) { throw; }
+                catch (Exception ex) { context.Log($"地图自动标点未完成（不影响继续寻路）：{ex.Message}"); }
+                _after = Now;
+                current = await WaitAsync(o => World(o) || MapOpen(o),
+                    "自动标点后确认当前页面", ct, 4, closeStableMs, NavigationStability.Page, observationOnly: true,
+                    observe: recognizer.ObserveMapAnchorAsync);
+                if (current.Page == NavigationPage.World)
+                {
+                    var hud = await WorldForInputAsync(referenceFrame, ct);
+                    CheckMapEpoch(referenceFrame, generation, hud.Frame);
+                    context.Log($"地区地图复核位置 ({anchor.Position!.X:F1}, {anchor.Position.Y:F1})，已确认返回大世界");
+                    return new(anchor.Position, anchor.Frame, hud, stableHeading, generation);
+                }
+            }
+            // Escape can close a retained detail or pin panel first. Allow up to 3 presses to return cleanly to World.
+            for (var i = 0; i < 3; i++)
             {
                 var page = current.Page;
-                bool Source(NavigationObservation o) => o.Page == page && Registered(o) && SameViewport(current, o);
+                var useRegistration = page != NavigationPage.OtherMap && Registered(current);
+                bool Source(NavigationObservation o)
+                {
+                    CheckMapEpoch(referenceFrame, generation, o.Frame);
+                    return o.Page == page && (!useRegistration || (Registered(o) && SameViewport(current, o)));
+                }
                 await ActAsync(current, Source, (o, t) => Press(o, GameKey.Escape, t), "退出已定位的地区地图", ct,
-                    NavigationStability.Registration, stableMilliseconds: actionStableMs, observeForInput: recognizer.ObserveTeleportAsync);
-                current = await WaitAsync(o => World(o) || page == NavigationPage.TeleportDetail && o.Page == NavigationPage.LocalMap && Registered(o),
+                    useRegistration ? NavigationStability.Registration : NavigationStability.Page,
+                    stableMilliseconds: actionStableMs, observeForInput: recognizer.ObserveTeleportAsync);
+                if (onMapAnchorReady is not null)
+                {
+                    await context.Execution.DelayAsync(TimeSpan.FromMilliseconds(220), ct);
+                    _after = Now;
+                }
+                current = await WaitAsync(
+                    o => World(o) || (onMapAnchorReady is not null
+                        ? MapOpen(o)
+                        : page == NavigationPage.TeleportDetail && o.Page == NavigationPage.LocalMap && Registered(o)),
                     "确认关闭地图后的页面", ct, 4, closeStableMs, NavigationStability.Page, observationOnly: true,
-                    observe: page == NavigationPage.LocalMap ? recognizer.ObserveWorldPageAsync : recognizer.ObserveMapAnchorAsync);
+                    observe: onMapAnchorReady is null && page == NavigationPage.LocalMap
+                        ? recognizer.ObserveWorldPageAsync
+                        : recognizer.ObserveMapAnchorAsync);
                 if (current.Page == NavigationPage.World)
                 {
                     var hud = await WorldForInputAsync(referenceFrame, ct);

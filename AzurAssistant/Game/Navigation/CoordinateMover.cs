@@ -258,13 +258,34 @@ public sealed class CoordinateMover(TaskContext context, NavigationSession sessi
                 await ReleaseCarriedHoldAndBrakeAsync(_lastVerified, target, generation, token);
             }
         }
+        var bestProgressDistance = double.PositiveInfinity;
+        var lastProgressAt = context.Execution.Elapsed;
+        void RecordProgress(double distance)
+        {
+            if (double.IsFinite(distance) && bestProgressDistance - distance >= 4.0)
+            {
+                bestProgressDistance = distance;
+                lastProgressAt = context.Execution.Elapsed;
+            }
+        }
+        void CheckProgressStall(double distance)
+        {
+            RecordProgress(distance);
+            if (distance > session.ArrivalRadius && context.Execution.Elapsed - lastProgressAt >= TimeSpan.FromSeconds(28))
+            {
+                ReleaseCarriedHold();
+                context.Input.ReleaseAll();
+                throw new WaypointStuckException($"寻路超过 28 秒未接近目标（剩余 {distance:F1}px），判定为卡点。");
+            }
+        }
         async Task<NavigationObservation?> Recover(MapPosition origin, FrameSnapshot frame, double radius, int referenceGeneration,
             bool forceStep = false, bool independentMapFix = false, LocalMapAnchor? confirmed = null)
         {
             var repeat = referenceGeneration == lastRecoveryGeneration && lastRecoveryFix is { } last
                 && last.SameMap(origin) && last.DistanceTo(origin) <= 4;
             var result = await _mapTravel.RecoverAsync(origin, frame, radius, target, maximumDistance, _turnGain, token,
-                referenceGeneration, requireMapStep: forceStep || repeat, verifiedDistance: verifiedMapDistance,
+                referenceGeneration, requireMapStep: forceStep || repeat,
+                verifiedDistance: d => { RecordProgress(d); verifiedMapDistance?.Invoke(d); },
                 obstacle: obstacle, flightSpeed: _measuredFlightSpeed, independentMapFix: independentMapFix, confirmed: confirmed);
             lastRecoveryFix = result.Anchor.Position;
             lastRecoveryGeneration = result.Anchor.Generation;
@@ -394,7 +415,8 @@ public sealed class CoordinateMover(TaskContext context, NavigationSession sessi
                     }
                     return await Recover(anchor.Position, anchor.World.Frame, 8, anchor.Generation, confirmed: anchor);
                 }
-                catch (Exception error) when (!token.IsCancellationRequested && error is NavigationException or ObservationInvalidatedException)
+                catch (Exception error) when (!token.IsCancellationRequested && error is not WaypointStuckException
+                    && error is NavigationException or ObservationInvalidatedException)
                 {
                     reason = error.Message;
                     context.Log($"本次家园大地图恢复未完成：{reason}");
@@ -415,6 +437,8 @@ public sealed class CoordinateMover(TaskContext context, NavigationSession sessi
                 token.ThrowIfCancellationRequested();
                 await context.Execution.WaitAsync(token);
                 session.CheckMovementGeneration();
+                if (current.Position is { } verifiedPos && verifiedPos.SameMap(target))
+                    CheckProgressStall(verifiedPos.DistanceTo(target));
                 if (continueCarried)
                 {
                     continueCarried = false;
@@ -469,7 +493,7 @@ public sealed class CoordinateMover(TaskContext context, NavigationSession sessi
                     error = CameraSteering.Difference(bearing, before);
                     motion = motion with { Heading = before };
                     if (!NeedsCourseCorrection(error, current.Position!.DistanceTo(target), 12, session.ArrivalRadius)) continue;
-                    if (++turns > 32) throw new NavigationException("分段转向仍未对准目标，已停止。");
+                    if (++turns > 32) throw new WaypointStuckException("分段转向仍未对准目标，已停止。");
                     var turnError = homeTurnRecoveries > 0 && !session.Mounted ? Math.Clamp(error, -55, 55) : error;
                     if (calibration?.Gain is { } learned) _turnGain = learned;
                     var dx = calibration is not null ? calibration.Plan(turnError, _turnGain, retryCalibration)
@@ -681,13 +705,15 @@ public sealed class CoordinateMover(TaskContext context, NavigationSession sessi
                 }
                 else if (++stalledRecoveries >= 3)
                 {
-                    if (triedMapStep) throw new NavigationException("地图分段复核后仍连续无法向本点位前进，已停止。");
+                    if (triedMapStep) throw new WaypointStuckException("地图分段复核后仍连续无法向本点位前进，已停止。");
                     triedMapStep = true;
                     var fix = await Recover(current.Position, current.Frame, radius, generation, forceStep: true);
                     if (fix is null) return _mapArrival!.Position;
                     current = fix;
                     stalledRecoveries = 0;
                 }
+                if (current.Position is { } recoveredPos && recoveredPos.SameMap(target))
+                    CheckProgressStall(recoveredPos.DistanceTo(target));
                 motion = null;
                 turns = stalledCalibrationSteps = 0;
                 retryCalibration = false;
@@ -704,7 +730,8 @@ public sealed class CoordinateMover(TaskContext context, NavigationSession sessi
                 retryCalibration = false;
                 var remaining = current.Position!.DistanceTo(target);
                 if (recoveryDistance - remaining >= 4) { recoveryDistance = remaining; stalledRecoveries = 0; }
-                else if (++stalledRecoveries >= 3) throw new NavigationException("连续三次重新定位后仍未接近目标，已停止。");
+                else if (++stalledRecoveries >= 3) throw new WaypointStuckException("连续三次重新定位后仍未接近目标，已停止。");
+                CheckProgressStall(remaining);
             }
             catch (BlockedAhead blocked)
             {
@@ -726,6 +753,8 @@ public sealed class CoordinateMover(TaskContext context, NavigationSession sessi
                     }
                 }
                 session.CheckMovementGeneration();
+                if (current.Position is { } afterObstacle && afterObstacle.SameMap(target))
+                    CheckProgressStall(afterObstacle.DistanceTo(target));
                 motion = null;
             }
             catch (ObservationInvalidatedException)
@@ -743,9 +772,11 @@ public sealed class CoordinateMover(TaskContext context, NavigationSession sessi
                     current = fix;
                 }
                 session.CheckMovementGeneration();
+                if (current.Position is { } afterInvalidated && afterInvalidated.SameMap(target))
+                    CheckProgressStall(afterInvalidated.DistanceTo(target));
             }
         }
-        throw new NavigationException("移动调整次数达到上限，尚未到达目标。");
+        throw new WaypointStuckException("移动调整次数达到上限，尚未到达目标。");
     }
 
     private async Task<NavigationObservation> StepOverAsync(NavigationObservation blocked, MapPosition target, ObstacleAttempts obstacle,
@@ -832,7 +863,7 @@ public sealed class CoordinateMover(TaskContext context, NavigationSession sessi
             if (_takeoff is null || !_takeoff.SameMap(position) || _takeoff.DistanceTo(position) >= 6 ||
                 _takeoff.DistanceTo(target) - position.DistanceTo(target) >= 3)
                 _count = 0;
-            if (_count >= 2) throw new NavigationException("同一障碍连续两次越障后仍未接近目标，建议在通行处补录点位。");
+            if (_count >= 2) throw new WaypointStuckException("同一障碍连续两次越障后仍未接近目标，建议在通行处补录点位。");
             return _count == 1;
         }
 
@@ -1854,7 +1885,7 @@ public sealed record ForwardMotion(double Heading, double PixelsPerMillisecond)
     {
         var distance = before.DistanceTo(after);
         if (distance is < 1.2 or > 35)
-            throw new NavigationException("W前进未得到可靠位移，可能被阻挡或发生位置跳变；已停止。");
+            throw new WaypointStuckException("W前进未得到可靠位移，可能被阻挡或发生位置跳变；已停止。");
         return new(CameraSteering.Bearing(before, after), distance / milliseconds);
     }
 }

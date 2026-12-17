@@ -177,7 +177,13 @@ public sealed class FeatureCatalog : IDisposable
                     definition.AutoPickup == true ? new PickupRecognizer(_ocr, _realtimeAssets.Value, _pickupPreferences ?? (() => settings.PickupAllowlist)) : null,
                     definition.AutoPickup == true, settings.RetryDailyRoute ? Math.Clamp(settings.DailyRouteRetries, 1, 99) : 0, logDirectory: _logDirectory ?? Path.Combine(Path.GetDirectoryName(_routesDirectory)!, "logs"),
                     combat: definition.AutoCombat == true ? CombatTemplates.Load(definition.CombatTemplateName ?? settings.CombatTemplateName) : null)
-                { FlightCalibration = _flightCalibration, ScreenshotOnSpecialKibo = settings.ScreenshotOnSpecialKibo, StopOnSpecialKibo = settings.StopOnSpecialKibo });
+                {
+                    FlightCalibration = _flightCalibration,
+                    ScreenshotOnSpecialKibo = settings.ScreenshotOnSpecialKibo,
+                    AutoPinOnSpecialKibo = settings.AutoPinOnSpecialKibo,
+                    StopOnSpecialKibo = settings.StopOnSpecialKibo,
+                    SkipStuckWaypoint = settings.SkipStuckWaypoint
+                });
             }
         }
         var recovery = tasks.Count == 0 ? null : new MenuRecovery(_daily.Value,
@@ -276,7 +282,9 @@ public sealed class FeatureCatalog : IDisposable
         {
             FlightCalibration = _flightCalibration,
             ScreenshotOnSpecialKibo = markerSettings?.ScreenshotOnSpecialKibo ?? true,
+            AutoPinOnSpecialKibo = markerSettings?.AutoPinOnSpecialKibo ?? true,
             StopOnSpecialKibo = markerSettings?.StopOnSpecialKibo ?? false,
+            SkipStuckWaypoint = markerSettings?.SkipStuckWaypoint ?? true,
             Trace = trace,
             TracePointOffset = tracePointOffset
         };

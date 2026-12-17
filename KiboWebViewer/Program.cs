@@ -16,6 +16,7 @@ for (var i = 0; i < args.Length; i++)
 
 var configPath = Environment.GetEnvironmentVariable("KIBO_WEB_CONFIG") ?? AuthService.GetDefaultConfigPath();
 var markerRoot = Environment.GetEnvironmentVariable("KIBO_MARKER_ROOT") ?? KiboArchiveReader.GetDefaultMarkerRoot();
+var caughtPath = KiboCaughtStore.ResolveCaughtPath(configPath);
 var auth = new AuthService(configPath, cliSetPassword);
 
 if (cliSetPassword is not null)
@@ -33,6 +34,7 @@ if (auth.GeneratedInitialPassword is { } initialPassword)
 }
 
 var thumbnails = new ThumbnailCache();
+var caughtStore = new KiboCaughtStore(caughtPath);
 var broadcaster = new ArchiveEventBroadcaster(markerRoot);
 
 var builder = WebApplication.CreateBuilder(new WebApplicationOptions
@@ -117,8 +119,47 @@ app.MapGet("/api/cards", (HttpContext ctx, string? date) =>
         return Results.Json(new { error = "unauthorized" }, statusCode: 401);
 
     ctx.Response.Headers["Cache-Control"] = "no-store";
-    var data = KiboArchiveReader.Read(markerRoot, date);
+    var data = KiboArchiveReader.Read(markerRoot, date, caughtStore.Snapshot());
     return Results.Ok(data);
+});
+
+app.MapPost("/api/cards/caught", async (HttpContext ctx) =>
+{
+    if (!auth.IsAuthenticated(ctx))
+        return Results.Json(new { error = "unauthorized" }, statusCode: 401);
+
+    CaughtToggleRequest? body;
+    try
+    {
+        body = await ctx.Request.ReadFromJsonAsync<CaughtToggleRequest>(ctx.RequestAborted);
+    }
+    catch (JsonException)
+    {
+        return Results.BadRequest(new { ok = false, message = "请求格式无效。" });
+    }
+
+    if (body is null || body.Caught is null || body.Id is null)
+        return Results.BadRequest(new { ok = false, message = "请求参数缺失。" });
+
+    var rawId = body.Id;
+    var cardId = rawId.Trim();
+    if (cardId.Length == 0 || rawId.Length > 200 || cardId.Length > 200 || cardId.Any(char.IsControl))
+        return Results.BadRequest(new { ok = false, message = "无效的记录标识。" });
+
+    var caught = body.Caught.Value;
+    string? caughtAt;
+    try
+    {
+        caughtAt = caughtStore.SetCaught(cardId, caught);
+    }
+    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+    {
+        Console.Error.WriteLine($"保存捕获状态失败: {ex.Message}");
+        return Results.Json(new { ok = false, message = "保存标记状态失败，请稍后重试。" }, statusCode: 500);
+    }
+
+    broadcaster.BroadcastUpdate("caught", cardId, caught, caughtAt);
+    return Results.Ok(new { ok = true, id = cardId, caught, caughtAt });
 });
 
 app.MapGet("/api/image/{date}/{fileName}", async (HttpContext ctx, string date, string fileName, string? mode) =>
@@ -190,9 +231,11 @@ app.MapFallbackToFile("index.html");
 
 Console.WriteLine($"KiboWebViewer 监听: http://{auth.Config.ListenHost}:{auth.Config.Port}");
 Console.WriteLine($"监控目录: {markerRoot}");
+Console.WriteLine($"捕获记录: {caughtStore.FilePath}");
 await app.RunAsync();
 
 file sealed record LoginRequest(string? Password);
+file sealed record CaughtToggleRequest(string? Id, bool? Caught);
 
 file sealed class ArchiveEventBroadcaster : IDisposable
 {
@@ -231,6 +274,21 @@ file sealed class ArchiveEventBroadcaster : IDisposable
     {
         if (_subscribers.TryRemove(id, out var ch))
             ch.Writer.TryComplete();
+    }
+
+    public void BroadcastUpdate(string reason = "state", string? cardId = null, bool? caught = null, string? caughtAt = null)
+    {
+        if (_disposed) return;
+        var payload = JsonSerializer.Serialize(new
+        {
+            ts = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+            reason,
+            id = cardId,
+            caught,
+            caughtAt
+        });
+        foreach (var (_, ch) in _subscribers)
+            ch.Writer.TryWrite(payload);
     }
 
     private void EnsureWatcher()

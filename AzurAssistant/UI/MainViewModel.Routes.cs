@@ -230,9 +230,10 @@ public sealed partial class MainViewModel
     public string RouteTraceStatus => automation?.RouteTraceStatus ?? "";
     public bool HasRouteTraceStatus => !string.IsNullOrEmpty(RouteTraceStatus);
     internal bool ScreenshotOnSpecialKibo => Settings.ScreenshotOnSpecialKibo;
+    internal bool AutoPinOnSpecialKibo => Settings.AutoPinOnSpecialKibo;
     internal bool StopOnSpecialKibo => Settings.StopOnSpecialKibo;
-    internal bool SaveSpecialKiboOptions(bool screenshot, bool stop)
-        => SaveSettings(Settings with { ScreenshotOnSpecialKibo = screenshot, StopOnSpecialKibo = stop });
+    internal bool SaveSpecialKiboOptions(bool screenshot, bool autoPin, bool stop)
+        => SaveSettings(Settings with { ScreenshotOnSpecialKibo = screenshot, AutoPinOnSpecialKibo = autoPin, StopOnSpecialKibo = stop });
     public bool LoopQueue
     {
         get => Settings.LoopQueue;

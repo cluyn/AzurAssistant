@@ -1,5 +1,10 @@
 using System.Globalization;
+using System.Text;
+using System.Text.Encodings.Web;
+using System.Text.Json;
+using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
+using System.Text.Unicode;
 
 namespace KiboWebViewer;
 
@@ -19,7 +24,9 @@ public sealed record KiboCardDto(
     string Date,
     string Time,
     string Timestamp,
-    IReadOnlyList<KiboPictureDto> Pictures);
+    IReadOnlyList<KiboPictureDto> Pictures,
+    bool Caught,
+    string? CaughtAt);
 
 public sealed record KiboDateSummaryDto(string Date, int Count);
 
@@ -27,8 +34,149 @@ public sealed record KiboArchiveResponse(
     IReadOnlyList<KiboDateSummaryDto> Dates,
     string? SelectedDate,
     int TotalCount,
+    int UncaughtCount,
+    int CaughtCount,
     IReadOnlyList<KiboCardDto> Cards,
     string ServerTime);
+
+public sealed class KiboCaughtStore
+{
+    private static readonly JsonSerializerOptions JsonOptions = new()
+    {
+        WriteIndented = true,
+        Encoder = JavaScriptEncoder.Create(UnicodeRanges.All)
+    };
+
+    private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
+
+    private readonly string _filePath;
+    private readonly object _gate = new();
+    private readonly Dictionary<string, string> _caught = new(StringComparer.Ordinal);
+
+    private sealed class CaughtStateFile
+    {
+        [JsonPropertyName("caught")]
+        public Dictionary<string, string>? Caught { get; set; }
+    }
+
+    public KiboCaughtStore(string filePath)
+    {
+        _filePath = filePath;
+        LoadInitial();
+    }
+
+    public string FilePath => _filePath;
+
+    public static string GetDefaultCaughtPath()
+    {
+        var localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        return Path.Combine(localAppData, "AzurAssistant", "kibo-caught.json");
+    }
+
+    public static string ResolveCaughtPath(string? configPath)
+    {
+        var envPath = Environment.GetEnvironmentVariable("KIBO_CAUGHT_FILE");
+        if (!string.IsNullOrWhiteSpace(envPath))
+            return envPath.Trim();
+
+        if (!string.IsNullOrWhiteSpace(configPath))
+        {
+            var dir = Path.GetDirectoryName(configPath);
+            if (!string.IsNullOrEmpty(dir))
+                return Path.Combine(dir, "kibo-caught.json");
+        }
+
+        return GetDefaultCaughtPath();
+    }
+
+    public IReadOnlyDictionary<string, string> Snapshot()
+    {
+        lock (_gate)
+        {
+            return new Dictionary<string, string>(_caught, StringComparer.Ordinal);
+        }
+    }
+
+    public string? SetCaught(string cardId, bool caught)
+    {
+        lock (_gate)
+        {
+            string? caughtAt;
+            if (caught)
+            {
+                if (!_caught.TryGetValue(cardId, out caughtAt) || string.IsNullOrWhiteSpace(caughtAt))
+                {
+                    caughtAt = DateTimeOffset.UtcNow.ToString("O", CultureInfo.InvariantCulture);
+                    _caught[cardId] = caughtAt;
+                }
+            }
+            else
+            {
+                _caught.Remove(cardId);
+                caughtAt = null;
+            }
+
+            SaveLocked();
+            return caughtAt;
+        }
+    }
+
+    private void LoadInitial()
+    {
+        if (!File.Exists(_filePath))
+            return;
+
+        try
+        {
+            var json = File.ReadAllText(_filePath, Encoding.UTF8);
+            if (string.IsNullOrWhiteSpace(json))
+                return;
+
+            var parsed = JsonSerializer.Deserialize<CaughtStateFile>(json);
+            if (parsed?.Caught is null)
+                return;
+
+            foreach (var (key, value) in parsed.Caught)
+            {
+                if (!string.IsNullOrWhiteSpace(key) && !string.IsNullOrWhiteSpace(value))
+                    _caught[key] = value;
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
+        {
+            Console.Error.WriteLine($"读取捕获状态文件失败 ({_filePath}): {ex.Message}");
+        }
+    }
+
+    private void SaveLocked()
+    {
+        var dir = Path.GetDirectoryName(_filePath);
+        if (!string.IsNullOrEmpty(dir))
+            Directory.CreateDirectory(dir);
+
+        var model = new CaughtStateFile
+        {
+            Caught = new Dictionary<string, string>(_caught, StringComparer.Ordinal)
+        };
+        var json = JsonSerializer.Serialize(model, JsonOptions);
+        var tempPath = $"{_filePath}.{Guid.NewGuid():N}.tmp";
+
+        try
+        {
+            File.WriteAllText(tempPath, json, Utf8NoBom);
+            File.Move(tempPath, _filePath, overwrite: true);
+        }
+        finally
+        {
+            try
+            {
+                if (File.Exists(tempPath))
+                    File.Delete(tempPath);
+            }
+            catch { }
+        }
+    }
+}
 
 public static class KiboArchiveReader
 {
@@ -48,11 +196,14 @@ public static class KiboArchiveReader
         return Path.Combine(localAppData, "AzurAssistant", "logs", "特殊标记");
     }
 
-    public static KiboArchiveResponse Read(string markerRoot, string? filterDate = null)
+    public static KiboArchiveResponse Read(
+        string markerRoot,
+        string? filterDate = null,
+        IReadOnlyDictionary<string, string>? caughtMap = null)
     {
         var nowText = DateTimeOffset.Now.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture);
         if (!Directory.Exists(markerRoot))
-            return new([], filterDate, 0, [], nowText);
+            return new([], filterDate, 0, 0, 0, [], nowText);
 
         var dayFolders = Directory.EnumerateDirectories(markerRoot)
             .Select(folder => (Folder: folder, FolderName: Path.GetFileName(folder), Date: ReadDate(Path.GetFileName(folder))))
@@ -66,7 +217,7 @@ public static class KiboArchiveReader
 
         foreach (var day in dayFolders)
         {
-            var dayCards = ReadDay(day.Folder, day.Date!.Value).ToArray();
+            var dayCards = ReadDay(day.Folder, day.Date!.Value, caughtMap).ToArray();
             if (dayCards.Length == 0) continue;
             dates.Add(new(day.FolderName, dayCards.Length));
             total += dayCards.Length;
@@ -74,7 +225,10 @@ public static class KiboArchiveReader
                 allCards.AddRange(dayCards);
         }
 
-        return new(dates, string.IsNullOrEmpty(filterDate) ? null : filterDate, total, allCards, nowText);
+        var caughtCount = allCards.Count(c => c.Caught);
+        var uncaughtCount = allCards.Count - caughtCount;
+
+        return new(dates, string.IsNullOrEmpty(filterDate) ? null : filterDate, total, uncaughtCount, caughtCount, allCards, nowText);
     }
 
     public static string? ResolveSafeImagePath(string markerRoot, string date, string fileName)
@@ -97,7 +251,7 @@ public static class KiboArchiveReader
         DateOnly.TryParseExact(text, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var date)
             ? date : null;
 
-    private static IEnumerable<KiboCardDto> ReadDay(string folder, DateOnly date)
+    private static IEnumerable<KiboCardDto> ReadDay(string folder, DateOnly date, IReadOnlyDictionary<string, string>? caughtMap)
     {
         var dateText = date.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
         IEnumerable<string> files;
@@ -135,13 +289,18 @@ public static class KiboArchiveReader
 
             var timeText = group[0].Time.ToString("HH:mm:ss", CultureInfo.InvariantCulture);
             var id = $"{dateText}/{group[0].Name}/{timeText}";
+            var caughtAt = caughtMap is not null && caughtMap.TryGetValue(id, out var ts) && !string.IsNullOrWhiteSpace(ts)
+                ? ts
+                : null;
             yield return new KiboCardDto(
                 id,
                 group[0].Name,
                 dateText,
                 timeText,
                 $"{dateText} {timeText}",
-                pictures);
+                pictures,
+                caughtAt is not null,
+                caughtAt);
         }
     }
 

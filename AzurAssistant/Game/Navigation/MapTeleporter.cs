@@ -40,12 +40,14 @@ public sealed class MapTeleporter(TaskContext context, INavigationRecognizer rec
             return;
         }
         if (current.Page == NavigationPage.MainMenu) current = await session.EnsureWorldAsync(token);
+        var escapedLocalMap = false;
         for (var transition = 0; transition < 6; transition++)
         {
             if (Displayed(current) == mapId && current.Page is NavigationPage.LocalMap or NavigationPage.TeleportDetail or NavigationPage.OverlapChoices) break;
             var openingFromWorld = current.Page == NavigationPage.World;
             var previousMap = Displayed(current);
             var expectWorldMap = false;
+            var expectEscapedLocalMap = false;
             var expectedLocalMap = previousMap;
             if (openingFromWorld)
             {
@@ -73,14 +75,32 @@ public sealed class MapTeleporter(TaskContext context, INavigationRecognizer rec
                 await ActAsync(current, o => o.Page is NavigationPage.TeleportDetail or NavigationPage.OverlapChoices,
                     (o, ct) => context.Input.PressKeyAsync(o.Frame, GameKey.Escape, ct), "关闭原目标详情", token);
             }
+            else if (current.Page is NavigationPage.LocalMap or NavigationPage.OtherMap && !escapedLocalMap)
+            {
+                escapedLocalMap = true;
+                expectEscapedLocalMap = true;
+                var sourcePage = current.Page;
+                context.Log("当前地图未识别到世界地图切换入口，按 Escape 退出或关闭浮层后重试");
+                await ActAsync(current, o => o.Page == sourcePage,
+                    (o, ct) => o.WorldMapButton is not null ? Task.CompletedTask : context.Input.PressKeyAsync(o.Frame, GameKey.Escape, ct),
+                    "重置当前地图页面", token, stability: NavigationStability.Page);
+            }
             else throw new NavigationException("当前页面没有可确认的地图切换入口。");
             // A changed page alone can be an unfinished transition. Require the requested destination state.
             current = await WaitAsync(o => expectWorldMap
                     ? o.Page == NavigationPage.WorldMap && o.WorldRegion is not null
-                    : current.Page == NavigationPage.World && o.Page == NavigationPage.OtherMap && o.WorldMapButton is not null
-                      || (o.Page is NavigationPage.LocalMap or NavigationPage.TeleportDetail or NavigationPage.OverlapChoices)
-                        && Displayed(o) is { } shown && (expectedLocalMap is null || shown == expectedLocalMap),
-                expectWorldMap ? $"等待世界地图上的{map.Name}入口" : "确认地图切换结果", token, stability: NavigationStability.Target);
+                    : expectEscapedLocalMap
+                      ? o.Page == NavigationPage.World
+                        || o.Page == NavigationPage.WorldMap
+                        || (o.Page is NavigationPage.LocalMap or NavigationPage.OtherMap) && o.WorldMapButton is not null
+                        || (o.Page is NavigationPage.LocalMap or NavigationPage.TeleportDetail or NavigationPage.OverlapChoices) && Displayed(o) == mapId
+                      : current.Page == NavigationPage.World && o.Page == NavigationPage.OtherMap && o.WorldMapButton is not null
+                        || (o.Page is NavigationPage.LocalMap or NavigationPage.TeleportDetail or NavigationPage.OverlapChoices)
+                          && Displayed(o) is { } shown && (expectedLocalMap is null || shown == expectedLocalMap),
+                expectWorldMap ? $"等待世界地图上的{map.Name}入口"
+                    : expectEscapedLocalMap ? "等待返回大世界或恢复地图入口"
+                    : "确认地图切换结果",
+                token, stability: expectEscapedLocalMap ? NavigationStability.Page : NavigationStability.Target);
             // Only this stable frame precedes both the region switch and the first pan.
             if (openingFromWorld) session.ObserveDepartureMap?.Invoke(current.Frame);
         }
@@ -103,14 +123,14 @@ public sealed class MapTeleporter(TaskContext context, INavigationRecognizer rec
         if (current.Page == NavigationPage.OverlapChoices)
         {
             if (current.SelectedName != target.Name || current.OverlapChoice is null)
-                throw new NavigationException("重叠列表中未确认指定传送点名称。");
+                throw new WaypointStuckException("重叠列表中未确认指定传送点名称。", isTeleport: true);
             await ActAsync(current, o => o.Page == NavigationPage.OverlapChoices && o.SelectedName == target.Name && o.OverlapChoice is not null,
                 (o, ct) => context.Input.ClickAsync(o.Frame, o.OverlapChoice!.Value, ct), "选择重叠目标", token);
             current = await WaitAsync(o => o.Page == NavigationPage.TeleportDetail, "确认传送详情", token,
                 stability: NavigationStability.Target);
         }
         if (current.Page != NavigationPage.TeleportDetail || Displayed(current) != mapId || current.SelectedName != target.Name || current.TeleportButton is null)
-            throw new NavigationException("详情页未确认指定传送点，未点击传送。");
+            throw new WaypointStuckException("详情页未确认指定传送点，未点击传送。", isTeleport: true);
         context.Log("已确认" + target.Name + "，执行一次传送");
         await ActAsync(current, o => o.Page == NavigationPage.TeleportDetail && Displayed(o) == mapId && o.SelectedName == target.Name && o.TeleportButton is not null,
             (o, ct) => context.Input.ClickAsync(o.Frame, o.TeleportButton!.Value, ct), "传送", token);
@@ -187,7 +207,9 @@ public sealed class MapTeleporter(TaskContext context, INavigationRecognizer rec
         deadline.CancelAfter(TimeSpan.FromMinutes(3));
         try { return await DragToTargetAsync(current, target, correctMap, deadline.Token); }
         catch (OperationCanceledException) when (!token.IsCancellationRequested && deadline.Token.IsCancellationRequested)
-        { throw new NavigationException($"寻找{target.Name}已用满3分钟，尚未确认目标图标；已停止拖动。"); }
+        { throw new WaypointStuckException($"寻找{target.Name}已用满3分钟，尚未确认目标图标；已停止拖动。", isTeleport: true); }
+        catch (NavigationException ex) when (ex is not WaypointStuckException)
+        { throw new WaypointStuckException(ex.Message, isTeleport: true); }
     }
 
     private async Task<NavigationObservation> DragToTargetAsync(NavigationObservation current, NavigationTeleport target,

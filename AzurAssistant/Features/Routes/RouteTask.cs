@@ -45,13 +45,24 @@ public sealed class RouteTask(INavigationRecognizer recognizer, RouteDefinition 
             && (current.Map?.Id ?? defaultMapId) == (next.Map?.Id ?? defaultMapId);
     }
 
-    internal static TimeSpan DeadlineAfterMapFix(double distance, TimeSpan elapsed, TimeSpan expires, ref double bestDistance)
+    internal static bool IsCoordinateWaypoint(RoutePoint point) => point.TeleportId is null && point.Action is null;
+
+    internal static int FindNextTeleportIndex(RouteDefinition route, int fromIndex)
+    {
+        var start = Math.Max(0, fromIndex + 1);
+        for (var i = start; i < route.Points.Count; i++)
+            if (route.Points[i].TeleportId is not null) return i;
+        return -1;
+    }
+
+    internal static TimeSpan DeadlineAfterMapFix(double distance, TimeSpan elapsed, TimeSpan expires, ref double bestDistance,
+        double maxSeconds = 300)
     {
         if (!double.IsFinite(distance) || distance < 0 || distance > bestDistance - 6 || elapsed >= expires) return expires;
         var first = double.IsPositiveInfinity(bestDistance);
         bestDistance = distance;
         if (first) return expires;
-        return TimeSpan.FromSeconds(Math.Max(expires.TotalSeconds, Math.Min(300, elapsed.TotalSeconds + 45)));
+        return TimeSpan.FromSeconds(Math.Max(expires.TotalSeconds, Math.Min(maxSeconds, elapsed.TotalSeconds + 45)));
     }
 
     private async Task<TaskResult> RunOnceAsync(TaskContext context, CancellationToken token)
@@ -91,10 +102,11 @@ public sealed class RouteTask(INavigationRecognizer recognizer, RouteDefinition 
         var pulse = switchGate is null ? null : new RouteSwitchPulse(navigationContext,
             TimeSpan.FromSeconds(route.CharacterSwitchSeconds!.Value), switchGate, recognizer.HasTravelHud).RunAsync(pulseStop!.Token);
         var kiboStopped = false;
-        var pendingScreenshots = route.MarkKibo == true && ScreenshotOnSpecialKibo && !StopOnSpecialKibo
+        var captureKiboMap = ScreenshotOnSpecialKibo || AutoPinOnSpecialKibo;
+        var pendingScreenshots = route.MarkKibo == true && captureKiboMap && !StopOnSpecialKibo
             ? new RouteMarkers.PendingScreenshots() : null;
         MapPosition? kiboStopPosition = null;
-        var kiboMonitor = route.MarkKibo == true && (StopOnSpecialKibo || ScreenshotOnSpecialKibo)
+        var kiboMonitor = route.MarkKibo == true && (StopOnSpecialKibo || captureKiboMap)
             ? new RouteKiboMonitor(navigationContext, recognizer.HasTravelHud, OnAmbientKibo) : null;
         using var markerStop = kiboMonitor is null ? null : CancellationTokenSource.CreateLinkedTokenSource(token);
         var markerWorker = kiboMonitor is null ? null : Task.Run(async () =>
@@ -115,7 +127,7 @@ public sealed class RouteTask(INavigationRecognizer recognizer, RouteDefinition 
             var pairedKibo = route.MarkKibo == true && !StopOnSpecialKibo;
             using var markers = route.MarkEggs == true || pairedKibo
                 ? new RouteMarkers(route.MarkEggs == true, pairedKibo, logDirectory,
-                    found => ReactToMarker(found, context, ScreenshotOnSpecialKibo, false, logDirectory, Trace, token),
+                    found => ReactToMarker(found, context, captureKiboMap, false, logDirectory, Trace, token),
                     kiboMonitor?.Counter) : null;
             var riding = new RouteMount(context, session);
             var activeMapId = firstMap.Id;
@@ -124,6 +136,8 @@ public sealed class RouteTask(INavigationRecognizer recognizer, RouteDefinition 
             RouteAction? activeMount = null;
             TimeSpan liftApplied = TimeSpan.Zero;
             var stepRetries = 0;
+            var skippedPoints = 0;
+            var consecutiveCoordSkips = 0;
             var teleportIssued = false;
             var mountSelected = false;
             var singleInputStarted = false;
@@ -145,6 +159,7 @@ public sealed class RouteTask(INavigationRecognizer recognizer, RouteDefinition 
                     index++;
                     liftApplied = TimeSpan.Zero;
                     stepRetries = 0;
+                    consecutiveCoordSkips = 0;
                     teleportIssued = mountSelected = singleInputStarted = false;
                     if (watch is not null) watch.Watching = false;
                     // Commit the step before using the map. A failed screenshot must not replay an action.
@@ -188,6 +203,123 @@ public sealed class RouteTask(INavigationRecognizer recognizer, RouteDefinition 
                     Trace?.Break();
                     context.Input.ReleaseAll();
                     session.ObserveRouteWorld = null;
+                    if (SkipStuckWaypoint)
+                    {
+                        var point = route.Points[index];
+                        var reason = ex is OperationCanceledException ? "点位寻路超时" : ex.Message;
+                        if (IsCoordinateWaypoint(point))
+                        {
+                            var skipImmediately = ex is WaypointStuckException or OperationCanceledException;
+                            if (!skipImmediately && stepRetries < 1)
+                            {
+                                stepRetries++;
+                                mover = null;
+                                finalArrival = null;
+                                context.Log($"第 {index + 1} 步尝试恢复（{stepRetries}/1）：{reason}");
+                                await context.Execution.WaitAsync(token);
+                                continue;
+                            }
+                            if (ex is OperationCanceledException)
+                                await TryReturnToWorldAsync();
+                            skippedPoints++;
+                            consecutiveCoordSkips++;
+                            mover = null;
+                            finalArrival = null;
+                            stepRetries = 0;
+                            liftApplied = TimeSpan.Zero;
+                            if (consecutiveCoordSkips >= 3)
+                            {
+                                var nextTp = FindNextTeleportIndex(route, index);
+                                if (nextTp >= 0)
+                                {
+                                    context.Log($"连续 3 个点位卡点，跳过当前区段并前往第 {nextTp + 1} 步传送点（{route.Points[nextTp].Name}）");
+                                    skippedPoints += nextTp - index - 1;
+                                    index = nextTp;
+                                    consecutiveCoordSkips = 0;
+                                    activeMount = null;
+                                    teleportIssued = mountSelected = singleInputStarted = false;
+                                    if (ExpectedMountBefore(nextTp) is null)
+                                    {
+                                        session.SetMount(false);
+                                        checkInitialRiding = true;
+                                    }
+                                    await TryReturnToWorldAsync();
+                                    await context.Execution.WaitAsync(token);
+                                    continue;
+                                }
+                            }
+                            context.Log($"第 {index + 1}/{route.Points.Count} 步寻路卡点，直接跳过并前往下一点：{reason}");
+                            index++;
+                            await context.Execution.WaitAsync(token);
+                            continue;
+                        }
+                        if (point.TeleportId is not null)
+                        {
+                            var skipImmediately = ex is WaypointStuckException { IsTeleport: true };
+                            if (!skipImmediately && stepRetries < 1)
+                            {
+                                stepRetries++;
+                                mover = null;
+                                finalArrival = null;
+                                context.Log($"第 {index + 1} 步传送点（{point.Name}）尝试恢复（{stepRetries}/1）：{reason}");
+                                await context.Execution.WaitAsync(token);
+                                continue;
+                            }
+                            await TryReturnToWorldAsync();
+                            var nextTp = FindNextTeleportIndex(route, index);
+                            if (nextTp >= 0)
+                            {
+                                context.Log($"第 {index + 1} 步传送点（{point.Name}）受阻，跳过该传送区段并前往第 {nextTp + 1} 步（{route.Points[nextTp].Name}）：{reason}");
+                                skippedPoints += nextTp - index;
+                                index = nextTp;
+                                stepRetries = 0;
+                                teleportIssued = false;
+                                mountSelected = false;
+                                singleInputStarted = false;
+                                liftApplied = TimeSpan.Zero;
+                                mover = null;
+                                finalArrival = null;
+                                activeMount = null;
+                                consecutiveCoordSkips = 0;
+                                if (ExpectedMountBefore(nextTp) is null)
+                                {
+                                    session.SetMount(false);
+                                    checkInitialRiding = true;
+                                }
+                                await context.Execution.WaitAsync(token);
+                                continue;
+                            }
+                            if (index > 0)
+                            {
+                                context.Log($"第 {index + 1} 步传送点（{point.Name}）受阻且后续无可用传送点，结束剩余区段：{reason}");
+                                skippedPoints += route.Points.Count - index;
+                                checkLastBoundary = false;
+                                break;
+                            }
+                            throw new NavigationException($"第 {index + 1} 步传送点（{point.Name}）受阻：{reason}");
+                        }
+                        if (point.Action?.Kind is "ascend" or "descend")
+                        {
+                            if (stepRetries >= 1)
+                            {
+                                context.Log($"第 {index + 1}/{route.Points.Count} 步升降操作受阻，直接跳过并前往下一点：{reason}");
+                                skippedPoints++;
+                                index++;
+                                stepRetries = 0;
+                                liftApplied = TimeSpan.Zero;
+                                mover = null;
+                                finalArrival = null;
+                                await context.Execution.WaitAsync(token);
+                                continue;
+                            }
+                            stepRetries++;
+                            mover = null;
+                            finalArrival = null;
+                            context.Log($"第 {index + 1} 步升降操作尝试恢复（{stepRetries}/1）：{reason}");
+                            await context.Execution.WaitAsync(token);
+                            continue;
+                        }
+                    }
                     if (stepRetries >= 3)
                         throw new NavigationException($"第 {index + 1} 步恢复 3 次仍未完成：{ex.Message}");
                     stepRetries++;
@@ -206,7 +338,45 @@ public sealed class RouteTask(INavigationRecognizer recognizer, RouteDefinition 
                 await markerWorker!;
                 await CompleteScreenshotsAsync();
             }
-            return new(true, $"路线“{route.Name}”的 {route.Points.Count} 个点位已完成");
+            return new(true, skippedPoints > 0
+                ? $"路线“{route.Name}”已完成（共 {route.Points.Count} 步，跳过 {skippedPoints} 个卡点）"
+                : $"路线“{route.Name}”的 {route.Points.Count} 个点位已完成");
+
+            RouteAction? ExpectedMountBefore(int targetIndex)
+            {
+                RouteAction? expected = null;
+                for (var k = 0; k < targetIndex; k++)
+                {
+                    var p = route.Points[k];
+                    if (p.TeleportId is { } tid)
+                    {
+                        var owner = p.Map is { } om ? recognizer.Maps.Single(m => m.Id == om.Id) : firstMap;
+                        if (owner.Teleports.Single(t => t.Id == tid).ArrivalMapId == "200000") expected = null;
+                        continue;
+                    }
+                    if (p.Action?.Kind == "mount") expected = p.Action;
+                    else if (p.Action?.Kind == "dismount") expected = null;
+                }
+                return expected;
+            }
+
+            async Task TryReturnToWorldAsync()
+            {
+                try
+                {
+                    for (var escape = 0; escape < 2; escape++)
+                    {
+                        var page = await session.WaitAsync(_ => true, "跳过卡点后检查页面", token,
+                            timeoutSeconds: 2, stableMilliseconds: 0, stability: NavigationStability.Page,
+                            observationOnly: true, requestFreshFrame: true, observe: recognizer.ObserveWorldPageAsync);
+                        if (page.Page == NavigationPage.World) return;
+                        await context.Input.PressKeyAsync(page.Frame, GameKey.Escape, token);
+                        await context.Execution.DelayAsync(TimeSpan.FromMilliseconds(350), token);
+                    }
+                }
+                catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }
+                catch { /* best-effort page cleanup before next waypoint or teleport */ }
+            }
 
             async Task CompleteScreenshotsAsync()
             {
@@ -217,7 +387,8 @@ public sealed class RouteTask(INavigationRecognizer recognizer, RouteDefinition 
                 context.Input.ReleaseAll();
                 mover = null;
                 finalArrival = null;
-                await markers!.CapturePendingMapAsync(context, session, recognizer, activeMapId, saved, token);
+                await markers!.CapturePendingMapAsync(context, session, recognizer, activeMapId, saved, token,
+                    autoPinOnMap: AutoPinOnSpecialKibo);
             }
 
             async Task RunPointAsync(int i)
@@ -365,13 +536,14 @@ public sealed class RouteTask(INavigationRecognizer recognizer, RouteDefinition 
                 }
                 using var deadline = context.Execution.CreateDeadline(token);
                 var started = context.Execution.Elapsed;
-                var expires = TimeSpan.FromMinutes(3);
+                var maxPointSeconds = SkipStuckWaypoint ? 180d : 300d;
+                var expires = SkipStuckWaypoint ? TimeSpan.FromSeconds(75) : TimeSpan.FromMinutes(3);
                 var bestMapDistance = double.PositiveInfinity;
                 deadline.CancelAfter(expires);
                 void VerifiedMapProgress(double distance)
                 {
                     var elapsed = context.Execution.Elapsed - started;
-                    var extension = DeadlineAfterMapFix(distance, elapsed, expires, ref bestMapDistance);
+                    var extension = DeadlineAfterMapFix(distance, elapsed, expires, ref bestMapDistance, maxPointSeconds);
                     if (extension == expires) return;
                     expires = extension;
                     deadline.CancelAfter(expires - elapsed);
@@ -404,9 +576,15 @@ public sealed class RouteTask(INavigationRecognizer recognizer, RouteDefinition 
                         context.Input.ReleaseAll();
                         session.ObserveRouteWorld = null;
                         RouteMarkers.Pictures? pictures = null;
-                        try { pictures = markers!.SaveWorld(found); }
-                        catch (Exception e) when (e is System.IO.IOException or UnauthorizedAccessException)
-                        { context.Log("特殊标记的大世界截图保存失败：" + e.Message); }
+                        if (found.Egg || ScreenshotOnSpecialKibo)
+                        {
+                            var toSave = found.Kibo && !ScreenshotOnSpecialKibo
+                                ? new RouteMarkerFound(found.World, found.Detected, found.Egg, false, found.DetectedPosition)
+                                : found;
+                            try { pictures = markers!.SaveWorld(toSave); }
+                            catch (Exception e) when (e is System.IO.IOException or UnauthorizedAccessException)
+                            { context.Log("特殊标记的大世界截图保存失败：" + e.Message); }
+                        }
                         var anchor = await session.RelocateOnLocalMapAsync(found.World.Position!, found.World.Frame, 60, deadline.Token,
                             mapFrame =>
                             {
@@ -418,7 +596,11 @@ public sealed class RouteTask(INavigationRecognizer recognizer, RouteDefinition 
                                 }
                                 catch (Exception e) when (e is System.IO.IOException or UnauthorizedAccessException)
                                 { context.Log("特殊标记的地区地图截图保存失败：" + e.Message); }
-                            }, mapShownSettle: found.Kibo && pictures is not null ? SpecialKiboMapSettle : TimeSpan.Zero);
+                            },
+                            mapShownSettle: found.Kibo && pictures is not null ? SpecialKiboMapSettle : TimeSpan.Zero,
+                            onMapAnchorReady: found.Kibo && AutoPinOnSpecialKibo
+                                ? (mapAnchor, ct) => markers!.TryAutoPinOnMapAsync(context, session, recognizer, mapAnchor, ct)
+                                : null);
                         if (session.Flying && anchor.HasConfirmedHeading) mover!.ResumeFromMap(anchor);
                         else
                         {

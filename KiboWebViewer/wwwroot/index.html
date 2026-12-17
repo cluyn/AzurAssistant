@@ -82,17 +82,56 @@
         <span id="updated-time" class="updated-time"></span>
       </div>
 
+      <div class="status-bar">
+        <div id="status-filter" class="status-filter" role="group" aria-label="按抓取状态筛选">
+          <button type="button" class="seg-btn" data-status="uncaught" aria-pressed="false">
+            <span class="seg-label">待抓</span>
+            <span id="count-uncaught" class="seg-count">0</span>
+          </button>
+          <button type="button" class="seg-btn" data-status="all" aria-pressed="true">
+            <span class="seg-label">全部</span>
+            <span id="count-all" class="seg-count">0</span>
+          </button>
+          <button type="button" class="seg-btn" data-status="caught" aria-pressed="false">
+            <span class="seg-label">已抓</span>
+            <span id="count-caught" class="seg-count">0</span>
+          </button>
+        </div>
+      </div>
+
       <nav id="date-bar" class="date-bar" aria-label="按日期筛选"></nav>
     </header>
 
     <main class="feed-main">
       <div id="empty-state" class="empty-state" hidden>
-        <p class="empty-title">暂无特殊奇波截图</p>
-        <p class="empty-desc">助手扫图发现特殊奇波后会自动实时出现在这里。</p>
+        <p id="empty-title" class="empty-title">暂无特殊奇波截图</p>
+        <p id="empty-desc" class="empty-desc">助手扫图发现特殊奇波后会自动实时出现在这里。</p>
       </div>
       <div id="cards-list" class="cards-list" aria-live="polite"></div>
     </main>
   </div>
+
+  <!-- Toast Notifications Region (popover="manual" with fallback for older browsers) -->
+  <div id="toast-region" class="toast-region" role="region" aria-label="状态通知">
+    <div id="error-toast" class="toast-card" popover="manual" data-tone="error">
+      <div class="toast-body">
+        <span class="toast-icon" aria-hidden="true">!</span>
+        <span id="error-toast-text" class="toast-text"></span>
+      </div>
+      <button
+        type="button"
+        id="error-toast-close"
+        class="toast-close"
+        popovertarget="error-toast"
+        popovertargetaction="hide"
+        aria-label="关闭通知"
+      >
+        关闭
+      </button>
+    </div>
+  </div>
+  <p class="visually-hidden">屏幕阅读器状态播报</p>
+  <div id="sr-announcer" class="visually-hidden" aria-live="assertive" aria-atomic="true"></div>
 
   <!-- Fullscreen Lightbox Modal (native dialog + closedby="any" + Safari fallback) -->
   <dialog id="lightbox" class="lightbox" closedby="any" aria-labelledby="lightbox-title">
@@ -111,7 +150,14 @@
       </div>
 
       <footer class="lightbox-footer">
-        <div id="lightbox-pair-tabs" class="pair-tabs" role="tablist" aria-label="切换现场与地图"></div>
+        <p id="lightbox-error" class="lightbox-error" role="alert" hidden></p>
+        <div class="lightbox-primary-row">
+          <div id="lightbox-pair-tabs" class="pair-tabs" role="tablist" aria-label="切换现场与地图"></div>
+          <button type="button" id="lb-catch-btn" class="lb-catch-btn" aria-pressed="false">
+            <span class="catch-icon" aria-hidden="true"></span>
+            <span class="catch-label">标记已抓</span>
+          </button>
+        </div>
         <div class="lightbox-nav">
           <button type="button" id="lb-zoom-reset" class="lb-btn" hidden>100%</button>
           <a id="lb-raw-link" class="lb-btn" target="_blank" rel="noopener">原图</a>

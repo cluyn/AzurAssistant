@@ -11,6 +11,10 @@ using AzurAssistant.Vision;
 
 namespace AzurAssistant.Features.Routes;
 
+internal enum PinPanelAction { None, Confirm, AbortForbidden, LimitReached }
+
+internal sealed record PinPanelDecision(PinPanelAction Action, ClientPoint? ClickPoint, string Reason);
+
 internal sealed class RouteMarkerFound(NavigationObservation world, FrameSnapshot detected, bool egg, bool kibo,
     MapPosition? detectedPosition = null) : Exception
 {
@@ -181,9 +185,181 @@ internal sealed class RouteMarkers(bool eggs, bool kibo, string? logDirectory,
         }
     }
 
-    internal Task TryAutoPinOnMapAsync(TaskContext context, NavigationSession session,
+    private static readonly PixelRegion PinPanelOcrRegion = new(1280, 40, 630, 1020);
+    private static readonly (int Dx, int Dy)[] AutoPinOffsets = [(28, 0), (-28, 0), (0, 28)];
+    private static readonly string[] PinConfirmKeywords = ["确认标记", "添加标记", "放置标记", "确认", "确定", "保存"];
+    private static readonly string[] PinForbiddenButtonWords = ["删除", "取消", "移除", "传送", "追踪"];
+    private int _savedAutoPinDiag;
+
+    internal static PinPanelDecision AnalyzePinPanel(IReadOnlyList<TextRegion> texts)
+    {
+        if (texts is null || texts.Count == 0)
+            return new(PinPanelAction.None, null, "未识别到右侧面板文字");
+
+        // Safety priority 1: NEVER interact with any panel containing teleport text.
+        foreach (var r in texts)
+        {
+            if (string.IsNullOrWhiteSpace(r.Text)) continue;
+            var compact = CompactText(r.Text);
+            if (compact.Contains("传送", StringComparison.Ordinal))
+                return new(PinPanelAction.AbortForbidden, null, $"检测到禁止关键词（传送）：{r.Text.Trim()}");
+        }
+
+        // Safety priority 2: detect custom pin limit reached.
+        foreach (var r in texts)
+        {
+            if (string.IsNullOrWhiteSpace(r.Text)) continue;
+            var compact = CompactText(r.Text);
+            if (compact.Contains("上限", StringComparison.Ordinal) || compact.Contains("已满", StringComparison.Ordinal))
+                return new(PinPanelAction.LimitReached, null, $"地图标记已达上限：{r.Text.Trim()}");
+        }
+
+        // Priority 3: locate a safe confirm button in the lower right panel (Y >= 520).
+        TextRegion? best = null;
+        var bestExact = false;
+        foreach (var r in texts)
+        {
+            if (r.Y < 520 || string.IsNullOrWhiteSpace(r.Text)) continue;
+            var compact = CompactText(r.Text);
+            if (PinForbiddenButtonWords.Any(word => compact.Contains(word, StringComparison.Ordinal)))
+                continue;
+            var exact = PinConfirmKeywords.Any(word => string.Equals(compact, word, StringComparison.Ordinal));
+            var matched = exact || PinConfirmKeywords.Any(word => compact.Contains(word, StringComparison.Ordinal));
+            if (!matched) continue;
+            if (best is null || (exact && !bestExact) || (exact == bestExact && r.Y > best.Y))
+            {
+                best = r;
+                bestExact = exact;
+            }
+        }
+        if (best is not null)
+        {
+            var center = new ClientPoint((int)Math.Round(best.X + best.Width / 2), (int)Math.Round(best.Y + best.Height / 2));
+            return new(PinPanelAction.Confirm, center, $"识别到确认按钮：{best.Text.Trim()}");
+        }
+
+        return new(PinPanelAction.None, null, "未检测到标点确认按钮");
+
+        static string CompactText(string text) => string.Concat(text.Trim().Where(c => !char.IsWhiteSpace(c)));
+    }
+
+    internal async Task TryAutoPinOnMapAsync(TaskContext context, NavigationSession session,
         INavigationRecognizer recognizer, NavigationObservation mapAnchor, CancellationToken token)
-        => Task.CompletedTask;
+    {
+        try
+        {
+            token.ThrowIfCancellationRequested();
+            var rawBase = mapAnchor.PlayerMarker ?? new ClientPoint(960, 540);
+            var basePoint = new ClientPoint(Math.Clamp(rawBase.X, 260, 1340), Math.Clamp(rawBase.Y, 180, 860));
+            var frame = mapAnchor.Frame;
+            var needFreshFrame = false;
+            FrameSnapshot? lastAfterFrame = null;
+            var lastAction = PinPanelAction.None;
+
+            foreach (var (dx, dy) in AutoPinOffsets)
+            {
+                token.ThrowIfCancellationRequested();
+                var candidate = new ClientPoint(Math.Clamp(basePoint.X + dx, 260, 1340), Math.Clamp(basePoint.Y + dy, 180, 860));
+                if (needFreshFrame || !NavigationSession.Fresh(frame) || !context.Execution.IsObservationCurrent(frame))
+                {
+                    frame = await ReadFreshMapFrameAsync(context, frame, token);
+                    needFreshFrame = false;
+                }
+                await context.Input.ClickAsync(frame, candidate, token);
+                await context.Execution.DelayAsync(TimeSpan.FromMilliseconds(320), token);
+                var afterFrame = await ReadFreshMapFrameAsync(context, frame, token);
+                frame = afterFrame;
+                lastAfterFrame = afterFrame;
+
+                if (afterFrame.Width < PinPanelOcrRegion.X + PinPanelOcrRegion.Width
+                    || afterFrame.Height < PinPanelOcrRegion.Y + PinPanelOcrRegion.Height)
+                {
+                    lastAction = PinPanelAction.None;
+                    continue;
+                }
+
+                var texts = await recognizer.ReadMapTextAsync(afterFrame, PinPanelOcrRegion, token);
+                var decision = AnalyzePinPanel(texts);
+                lastAction = decision.Action;
+
+                if (decision.Action == PinPanelAction.Confirm && decision.ClickPoint is { } confirmPoint)
+                {
+                    var clickFrame = NavigationSession.Fresh(afterFrame) && context.Execution.IsObservationCurrent(afterFrame)
+                        ? afterFrame : await ReadFreshMapFrameAsync(context, afterFrame, token);
+                    await context.Input.ClickAsync(clickFrame, confirmPoint, token);
+                    await context.Execution.DelayAsync(TimeSpan.FromMilliseconds(260), token);
+                    context.Log("已在特殊奇波位置自动添加地图标记（抓完后在地图取消标记即可）");
+                    return;
+                }
+                if (decision.Action == PinPanelAction.LimitReached)
+                {
+                    context.Log("游戏内地图自定义标记已达上限，跳过自动标点");
+                    var escFrame = NavigationSession.Fresh(afterFrame) && context.Execution.IsObservationCurrent(afterFrame)
+                        ? afterFrame : await ReadFreshMapFrameAsync(context, afterFrame, token);
+                    await context.Input.PressKeyAsync(escFrame, GameKey.Escape, token);
+                    return;
+                }
+                if (decision.Action == PinPanelAction.AbortForbidden)
+                {
+                    context.Log("地图点击命中传送/详情节点，已取消并换偏移重试");
+                    var escFrame = NavigationSession.Fresh(afterFrame) && context.Execution.IsObservationCurrent(afterFrame)
+                        ? afterFrame : await ReadFreshMapFrameAsync(context, afterFrame, token);
+                    await context.Input.PressKeyAsync(escFrame, GameKey.Escape, token);
+                    await context.Execution.DelayAsync(TimeSpan.FromMilliseconds(220), token);
+                    needFreshFrame = true;
+                }
+            }
+
+            if (lastAction == PinPanelAction.None && lastAfterFrame is not null)
+            {
+                if (Interlocked.Exchange(ref _savedAutoPinDiag, 1) == 0 && SaveAutoPinDiagnostic(lastAfterFrame))
+                    context.Log("已尝试在地图标点但未检测到确认按钮（已保存诊断截图 auto-pin-diag.png，不影响继续扫图）");
+                else
+                    context.Log("已尝试在地图标点但未检测到确认按钮（不影响继续扫图）");
+                var escFrame = NavigationSession.Fresh(lastAfterFrame) && context.Execution.IsObservationCurrent(lastAfterFrame)
+                    ? lastAfterFrame : await ReadFreshMapFrameAsync(context, lastAfterFrame, token);
+                await context.Input.PressKeyAsync(escFrame, GameKey.Escape, token);
+            }
+            else if (lastAction == PinPanelAction.AbortForbidden)
+            {
+                context.Log("地图标点周边均命中传送/详情节点，跳过本次自动标点");
+            }
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }
+        catch (Exception ex)
+        {
+            context.Log($"地图自动标点未完成（不影响继续扫图）：{ex.Message}");
+        }
+    }
+
+    private static async Task<FrameSnapshot> ReadFreshMapFrameAsync(TaskContext context, FrameSnapshot previous, CancellationToken token)
+    {
+        using var waitBudget = context.Execution.CreateDeadline(token);
+        waitBudget.CancelAfter(TimeSpan.FromSeconds(3));
+        var since = System.Diagnostics.Stopwatch.GetElapsedTime(0);
+        if (since < previous.SystemTimestamp) since = previous.SystemTimestamp;
+        return await context.Frames.ReadForInputCheckAsync(since, waitBudget.Token)
+            ?? await context.Frames.ReadAfterAsync(since, waitBudget.Token);
+    }
+
+    private bool SaveAutoPinDiagnostic(FrameSnapshot frame)
+    {
+        try
+        {
+            var folder = Path.Combine(_root, "特殊标记");
+            Directory.CreateDirectory(folder);
+            var path = Path.Combine(folder, "auto-pin-diag.png");
+            var temp = path + ".tmp";
+            try
+            {
+                File.WriteAllBytes(temp, Encode(frame));
+                File.Move(temp, path, overwrite: true);
+                return true;
+            }
+            finally { if (File.Exists(temp)) File.Delete(temp); }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return false; }
+    }
 
     internal async Task CapturePendingMapAsync(TaskContext context, NavigationSession session,
         INavigationRecognizer recognizer, string mapId, IReadOnlyList<Pending> saved, CancellationToken token,
@@ -212,6 +388,8 @@ internal sealed class RouteMarkers(bool eggs, bool kibo, string? logDirectory,
         bool SamePage(NavigationObservation o) => world.Frame.SameViewport(o.Frame) && generation == context.Execution.Generation;
         bool Map(NavigationObservation o) => SamePage(o) && o.DisplayedMapId == mapId
             && o.Page is NavigationPage.LocalMap or NavigationPage.TeleportDetail;
+        bool MapOrOther(NavigationObservation o) => SamePage(o)
+            && o.Page is NavigationPage.LocalMap or NavigationPage.TeleportDetail or NavigationPage.OtherMap;
         await session.ActAsync(world, o => SamePage(o) && o.Page == NavigationPage.World,
             (o, ct) => context.Input.PressKeyAsync(o.Frame, GameKey.Map, ct), "打开特殊奇波标记地图", token,
             NavigationStability.Page, observeForInput: session.WorldPageReader);
@@ -219,18 +397,36 @@ internal sealed class RouteMarkers(bool eggs, bool kibo, string? logDirectory,
             RouteTask.SpecialKiboMapSettle.TotalMilliseconds, NavigationStability.Page,
             observationOnly: true, observe: recognizer.ObserveMapAnchorAsync);
         SavePendingMaps(context, saved, page.Frame, token);
+        if (autoPinOnMap)
+        {
+            await TryAutoPinOnMapAsync(context, session, recognizer, page, token);
+            var afterPin = System.Diagnostics.Stopwatch.GetElapsedTime(0);
+            page = await session.WaitAsync(o => SamePage(o) && (o.Page == NavigationPage.World || MapOrOther(o)),
+                "标点后确认当前页面", token, 4, 200, NavigationStability.Page, observationOnly: true,
+                requestFreshFrame: true, observe: recognizer.ObserveMapAnchorAsync, capturedAfter: afterPin);
+            if (page.Page == NavigationPage.World) return;
+        }
 
-        // The retained detail panel, if present, closes before the map itself.
-        for (var i = 0; i < 2; i++)
+        // The retained detail or pin panel, if present, closes before the map itself.
+        var maxEscapes = autoPinOnMap ? 3 : 2;
+        for (var i = 0; i < maxEscapes; i++)
         {
             var source = page.Page;
-            await session.ActAsync(page, o => Map(o) && o.Page == source,
+            await session.ActAsync(page, o => (autoPinOnMap ? MapOrOther(o) : Map(o)) && o.Page == source,
                 (o, ct) => context.Input.PressKeyAsync(o.Frame, GameKey.Escape, ct), "关闭特殊奇波标记地图", token,
                 NavigationStability.Page, observeForInput: recognizer.ObserveTeleportAsync);
+            TimeSpan? afterEscape = null;
+            if (autoPinOnMap)
+            {
+                await context.Execution.DelayAsync(TimeSpan.FromMilliseconds(220), token);
+                afterEscape = System.Diagnostics.Stopwatch.GetElapsedTime(0);
+            }
             page = await session.WaitAsync(o => SamePage(o) && (o.Page == NavigationPage.World ||
-                source == NavigationPage.TeleportDetail && o.Page == NavigationPage.LocalMap && Map(o)),
+                (autoPinOnMap ? MapOrOther(o) : source == NavigationPage.TeleportDetail && o.Page == NavigationPage.LocalMap && Map(o))),
                 "确认标记后返回大世界", token, 4, 300, NavigationStability.Page, observationOnly: true,
-                observe: source == NavigationPage.LocalMap ? recognizer.ObserveWorldPageAsync : recognizer.ObserveMapAnchorAsync);
+                requestFreshFrame: autoPinOnMap,
+                observe: !autoPinOnMap && source == NavigationPage.LocalMap ? recognizer.ObserveWorldPageAsync : recognizer.ObserveMapAnchorAsync,
+                capturedAfter: afterEscape);
             if (page.Page == NavigationPage.World) return;
         }
         throw new NavigationException("未确认特殊奇波标记地图已关闭。");

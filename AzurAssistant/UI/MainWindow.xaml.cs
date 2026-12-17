@@ -233,6 +233,7 @@ public partial class MainWindow : Window
     private void OnSpecialKiboSettings(object sender, RoutedEventArgs e)
     {
         var screenshot = new CheckBox { Content = "识别到特殊奇波后截图", IsChecked = ViewModel.ScreenshotOnSpecialKibo, Margin = new Thickness(0, 0, 0, 12) };
+        var autoPin = new CheckBox { Content = "识别到特殊奇波后在地图自动标点", IsChecked = ViewModel.AutoPinOnSpecialKibo, Margin = new Thickness(0, 0, 0, 12) };
         var stop = new CheckBox { Content = "识别到特殊奇波后停止", IsChecked = ViewModel.StopOnSpecialKibo };
         var panel = new StackPanel { Margin = new Thickness(20), MinWidth = 250 };
         var dialog = new Window
@@ -245,13 +246,14 @@ public partial class MainWindow : Window
         dialog.SetResourceReference(BackgroundProperty, "WindowBackground");
         dialog.SetResourceReference(ForegroundProperty, "Ink");
         panel.Children.Add(screenshot);
+        panel.Children.Add(autoPin);
         panel.Children.Add(stop);
         var buttons = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right, Margin = new Thickness(0, 18, 0, 0) };
         var cancel = new Button { Content = "取消", IsCancel = true, MinWidth = 64, Margin = new Thickness(0, 0, 8, 0) };
         var save = new Button { Content = "保存", IsDefault = true, MinWidth = 64 };
         save.Click += (_, _) =>
         {
-            if (ViewModel.SaveSpecialKiboOptions(screenshot.IsChecked == true, stop.IsChecked == true)) dialog.DialogResult = true;
+            if (ViewModel.SaveSpecialKiboOptions(screenshot.IsChecked == true, autoPin.IsChecked == true, stop.IsChecked == true)) dialog.DialogResult = true;
             else MessageBox.Show(dialog, ViewModel.SettingsError ?? "设置保存失败。", dialog.Title);
         };
         buttons.Children.Add(cancel);
