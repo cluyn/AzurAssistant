@@ -1,5 +1,6 @@
 using AzurAssistant.Contracts;
 using AzurAssistant.Game.Navigation;
+using AzurAssistant.Vision;
 
 namespace AzurAssistant.Features.Routes;
 
@@ -46,12 +47,18 @@ internal sealed class RouteMount(TaskContext context, NavigationSession session)
             using (var hold = await context.Input.BeginKeyHoldAsync(frame, GameKey.Mount, ct))
             {
                 var start = context.Execution.Elapsed;
+                TemplateMatch? wheel;
                 do
                 {
                     frame = await RenewAsync(hold, frame, ct);
-                } while (context.Execution.Elapsed - start < TimeSpan.FromSeconds(2) || !_hud.IsWheelOpen(frame));
+                    wheel = _hud.MatchWheel(frame);
+                } while (context.Execution.Elapsed - start < TimeSpan.FromSeconds(2) || wheel is null);
                 var angle = (action.Slot!.Value - 1) * Math.PI / 4;
-                var point = new ClientPoint(960 + (int)Math.Round(222 * Math.Sin(angle)), 512 - (int)Math.Round(222 * Math.Cos(angle)));
+                // 「点击编辑轮盘」位于轮盘圆心下方约 22 像素；按实测位置换算，兼顾有无载具切换栏的布局。
+                var centerY = wheel.Center.Y - 22;
+                var point = new ClientPoint(
+                    wheel.Center.X + (int)Math.Round(235 * Math.Sin(angle)),
+                    centerY - (int)Math.Round(235 * Math.Cos(angle)));
                 await context.Input.ClickAsync(frame, point, ct);
                 selected?.Invoke();
             }

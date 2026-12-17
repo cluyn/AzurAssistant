@@ -11,6 +11,8 @@ internal sealed class MountHud
     // 升降提示尚未收起时，骑乘一行会向下移动。
     private static readonly PixelRegion LowerRideHint = new(1775, 672, 57, 34);
     private static readonly PixelRegion LowerLeaveHint = new(1730, 664, 110, 49);
+    // 解锁载具后顶部增加「坐骑 | 载具」切换栏，轮盘整体下移。
+    private static readonly PixelRegion WheelWithVehicleTab = new(896, 565, 128, 55);
     private readonly TemplateCatalog _icons = new(Path.Combine(AppContext.BaseDirectory, "assets", "route-actions"));
 
     internal static bool CanRead(FrameSnapshot frame) => frame.Width == FrameNormalizer.ReferenceWidth
@@ -20,7 +22,9 @@ internal sealed class MountHud
     internal bool IsFlying(FrameSnapshot frame) => _icons.Match(frame, "flying") is not null
         || _icons.Match(frame, "flying", FlyingWithExtraSkill) is not null;
     internal bool IsGroundMount(FrameSnapshot frame) => _icons.Match(frame, "ground") is not null;
-    internal bool IsWheelOpen(FrameSnapshot frame) => _icons.Match(frame, "wheel") is not null;
+    internal TemplateMatch? MatchWheel(FrameSnapshot frame) => _icons.Match(frame, "wheel")
+        ?? _icons.Match(frame, "wheel", WheelWithVehicleTab);
+    internal bool IsWheelOpen(FrameSnapshot frame) => MatchWheel(frame) is not null;
     internal bool IsRiding(FrameSnapshot frame) => HasDismountHint(frame) || IsFlying(frame) || IsGroundMount(frame);
 
     internal bool IsOnFoot(FrameSnapshot frame)
