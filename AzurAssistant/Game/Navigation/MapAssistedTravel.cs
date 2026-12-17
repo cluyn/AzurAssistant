@@ -66,6 +66,7 @@ internal sealed class MapAssistedTravel(TaskContext context, NavigationSession s
                 var turn = 0;
                 if (Math.Abs(error) > 14)
                 {
+                    using var suspendedSwitch = session.SuspendAmbientInput is { } suspend ? await suspend(token) : null;
                     turn = turnGain is { } gain
                         ? CameraSteering.MouseDelta(error, gain)
                         : Math.Sign(error) * (session.Flying ? (calibrationMisses == 0 ? 160 : 256) : (calibrationMisses == 0 ? 64 : 112));

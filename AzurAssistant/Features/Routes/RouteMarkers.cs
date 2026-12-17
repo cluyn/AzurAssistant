@@ -134,6 +134,8 @@ internal sealed class RouteMarkers(bool eggs, bool kibo, string? logDirectory,
             }
         }
 
+        public bool HasPending { get { lock (_gate) return _pending.Count > 0; } }
+
         public List<Pending>? Take()
         {
             lock (_gate)
@@ -269,6 +271,7 @@ internal sealed class RouteMarkers(bool eggs, bool kibo, string? logDirectory,
     internal async Task TryAutoPinOnMapAsync(TaskContext context, NavigationSession session,
         INavigationRecognizer recognizer, NavigationObservation mapAnchor, CancellationToken token)
     {
+        var createSent = false;
         try
         {
             token.ThrowIfCancellationRequested();
@@ -279,62 +282,149 @@ internal sealed class RouteMarkers(bool eggs, bool kibo, string? logDirectory,
             FrameSnapshot? lastAfterFrame = null;
             var lastAction = PinPanelAction.None;
 
+            async Task<FrameSnapshot> ClickWithRefreshAsync(FrameSnapshot current, ClientPoint target, bool allowRetryOnInvalidation)
+            {
+                for (var attempt = 0; attempt < 2; attempt++)
+                {
+                    if (!NavigationSession.Fresh(current) || !context.Execution.IsObservationCurrent(current))
+                        current = await ReadFreshMapFrameAsync(context, current, token);
+                    try
+                    {
+                        await context.Input.ClickAsync(current, target, token);
+                        return current;
+                    }
+                    catch (ObservationInvalidatedException) when (allowRetryOnInvalidation && attempt == 0)
+                    {
+                        current = await ReadFreshMapFrameAsync(context, current, token);
+                    }
+                }
+                throw new ObservationInvalidatedException();
+            }
+
+            async Task<(FrameSnapshot Frame, PinPanelDecision Decision)> PollPinPanelAsync(FrameSnapshot afterClick, int maxWaitMs)
+            {
+                await context.Execution.DelayAsync(TimeSpan.FromMilliseconds(180), token);
+                var started = System.Diagnostics.Stopwatch.GetElapsedTime(0);
+                FrameSnapshot observed = afterClick;
+                PinPanelDecision decision = new(PinPanelAction.None, null, "未识别到右侧面板文字");
+                while (true)
+                {
+                    observed = await ReadFreshMapFrameAsync(context, observed, token);
+                    if (observed.Width >= PinPanelOcrRegion.X + PinPanelOcrRegion.Width
+                        && observed.Height >= PinPanelOcrRegion.Y + PinPanelOcrRegion.Height)
+                    {
+                        var texts = await recognizer.ReadMapTextAsync(observed, PinPanelOcrRegion, token);
+                        decision = AnalyzePinPanel(texts);
+                        if (decision.Action != PinPanelAction.None) return (observed, decision);
+                    }
+                    if ((System.Diagnostics.Stopwatch.GetElapsedTime(0) - started).TotalMilliseconds >= maxWaitMs - 180)
+                        return (observed, decision);
+                    await context.Execution.DelayAsync(TimeSpan.FromMilliseconds(140), token);
+                }
+            }
+
             foreach (var (dx, dy) in AutoPinOffsets)
             {
                 token.ThrowIfCancellationRequested();
                 var candidate = new ClientPoint(Math.Clamp(basePoint.X + dx, 260, 1340), Math.Clamp(basePoint.Y + dy, 180, 860));
-                if (needFreshFrame || !NavigationSession.Fresh(frame) || !context.Execution.IsObservationCurrent(frame))
+                if (needFreshFrame)
                 {
                     frame = await ReadFreshMapFrameAsync(context, frame, token);
                     needFreshFrame = false;
                 }
-                await context.Input.ClickAsync(frame, candidate, token);
-                await context.Execution.DelayAsync(TimeSpan.FromMilliseconds(320), token);
-                var afterFrame = await ReadFreshMapFrameAsync(context, frame, token);
+                frame = await ClickWithRefreshAsync(frame, candidate, allowRetryOnInvalidation: true);
+                var (afterFrame, decision) = await PollPinPanelAsync(frame, maxWaitMs: 900);
                 frame = afterFrame;
                 lastAfterFrame = afterFrame;
-
-                if (afterFrame.Width < PinPanelOcrRegion.X + PinPanelOcrRegion.Width
-                    || afterFrame.Height < PinPanelOcrRegion.Y + PinPanelOcrRegion.Height)
-                {
-                    lastAction = PinPanelAction.None;
-                    continue;
-                }
-
-                var texts = await recognizer.ReadMapTextAsync(afterFrame, PinPanelOcrRegion, token);
-                var decision = AnalyzePinPanel(texts);
                 lastAction = decision.Action;
 
                 if (decision.Action == PinPanelAction.Confirm && decision.ClickPoint is { } confirmPoint)
                 {
-                    var clickFrame = NavigationSession.Fresh(afterFrame) && context.Execution.IsObservationCurrent(afterFrame)
-                        ? afterFrame : await ReadFreshMapFrameAsync(context, afterFrame, token);
+                    var clickFrame = afterFrame;
                     if (decision.IconPoint is { } kiboIcon)
                     {
-                        await context.Input.ClickAsync(clickFrame, kiboIcon, token);
+                        clickFrame = await ClickWithRefreshAsync(clickFrame, kiboIcon, allowRetryOnInvalidation: true);
                         await context.Execution.DelayAsync(TimeSpan.FromMilliseconds(140), token);
-                        clickFrame = await ReadFreshMapFrameAsync(context, clickFrame, token);
+                        // Re-read panel & button coordinates after selecting the Kibo icon; never reuse pre-icon button boxes.
+                        var recheckFrame = await ReadFreshMapFrameAsync(context, clickFrame, token);
+                        var recheckTexts = await recognizer.ReadMapTextAsync(recheckFrame, PinPanelOcrRegion, token);
+                        var recheck = AnalyzePinPanel(recheckTexts);
+                        if (recheck.Action != PinPanelAction.Confirm || recheck.ClickPoint is not { } verifiedCreate)
+                        {
+                            context.Log($"选择奇波图标后标点面板状态变化（{recheck.Reason}），取消本次创建以防误点");
+                            await PressEscapeSafeAsync(context, recheckFrame, token);
+                            return;
+                        }
+                        clickFrame = recheckFrame;
+                        confirmPoint = verifiedCreate;
                     }
-                    await context.Input.ClickAsync(clickFrame, confirmPoint, token);
-                    await context.Execution.DelayAsync(TimeSpan.FromMilliseconds(260), token);
-                    context.Log("已在特殊奇波位置自动创建奇波地图标记（抓完后在地图取消标记即可）");
+
+                    // Send "创建" AT MOST ONCE. If pre-send invalidation happens (e.g. 1200ms minimum click interval),
+                    // re-verify the panel on a fresh frame before sending, never blindly clicking stale coordinates.
+                    var needsRecheck = false;
+                    for (var createAttempt = 0; createAttempt < 2 && !createSent; createAttempt++)
+                    {
+                        if (needsRecheck || !NavigationSession.Fresh(clickFrame) || !context.Execution.IsObservationCurrent(clickFrame))
+                        {
+                            clickFrame = await ReadFreshMapFrameAsync(context, clickFrame, token);
+                            var freshTexts = await recognizer.ReadMapTextAsync(clickFrame, PinPanelOcrRegion, token);
+                            var freshDecision = AnalyzePinPanel(freshTexts);
+                            if (freshDecision.Action != PinPanelAction.Confirm || freshDecision.ClickPoint is not { } freshPoint)
+                            {
+                                context.Log($"发送创建前标点面板已变化（{freshDecision.Reason}），停止点击");
+                                return;
+                            }
+                            confirmPoint = freshPoint;
+                            needsRecheck = false;
+                        }
+                        try
+                        {
+                            await context.Input.ClickAsync(clickFrame, confirmPoint, token);
+                            createSent = true;
+                        }
+                        catch (ObservationInvalidatedException) when (createAttempt == 0)
+                        {
+                            needsRecheck = true;
+                        }
+                    }
+
+                    if (!createSent)
+                    {
+                        context.Log("未能取得有效画面发送创建标点，跳过本次标点");
+                        return;
+                    }
+
+                    // Verify the pin creation panel closes cleanly; never re-click "创建".
+                    await context.Execution.DelayAsync(TimeSpan.FromMilliseconds(220), token);
+                    var closed = false;
+                    var verifyFrame = clickFrame;
+                    for (var check = 0; check < 3; check++)
+                    {
+                        verifyFrame = await ReadFreshMapFrameAsync(context, verifyFrame, token);
+                        var postTexts = await recognizer.ReadMapTextAsync(verifyFrame, PinPanelOcrRegion, token);
+                        if (AnalyzePinPanel(postTexts).Action != PinPanelAction.Confirm)
+                        {
+                            closed = true;
+                            break;
+                        }
+                        await context.Execution.DelayAsync(TimeSpan.FromMilliseconds(180), token);
+                    }
+                    context.Log(closed
+                        ? "已在特殊奇波位置自动创建奇波地图标记（抓完后在地图取消标记即可）"
+                        : "已发送创建奇波地图标记，面板关闭未完全确认（不重复创建）");
                     return;
                 }
                 if (decision.Action == PinPanelAction.LimitReached)
                 {
-                    context.Log("游戏内地图自定义标记已达上限，跳过自动标点");
-                    var escFrame = NavigationSession.Fresh(afterFrame) && context.Execution.IsObservationCurrent(afterFrame)
-                        ? afterFrame : await ReadFreshMapFrameAsync(context, afterFrame, token);
-                    await context.Input.PressKeyAsync(escFrame, GameKey.Escape, token);
+                    context.Log($"游戏内地图自定义标记已达上限（{decision.Reason}），跳过自动标点");
+                    await PressEscapeSafeAsync(context, afterFrame, token);
                     return;
                 }
                 if (decision.Action == PinPanelAction.AbortForbidden)
                 {
-                    context.Log("地图点击命中传送/详情节点，已取消并换偏移重试");
-                    var escFrame = NavigationSession.Fresh(afterFrame) && context.Execution.IsObservationCurrent(afterFrame)
-                        ? afterFrame : await ReadFreshMapFrameAsync(context, afterFrame, token);
-                    await context.Input.PressKeyAsync(escFrame, GameKey.Escape, token);
-                    await context.Execution.DelayAsync(TimeSpan.FromMilliseconds(220), token);
+                    context.Log($"地图点击命中非创建面板（{decision.Reason}），已取消并换偏移重试");
+                    await PressEscapeSafeAsync(context, afterFrame, token);
+                    await context.Execution.DelayAsync(TimeSpan.FromMilliseconds(200), token);
                     needFreshFrame = true;
                 }
             }
@@ -345,9 +435,7 @@ internal sealed class RouteMarkers(bool eggs, bool kibo, string? logDirectory,
                     context.Log("已尝试在地图标点但未检测到确认按钮（已保存诊断截图 auto-pin-diag.png，不影响继续扫图）");
                 else
                     context.Log("已尝试在地图标点但未检测到确认按钮（不影响继续扫图）");
-                var escFrame = NavigationSession.Fresh(lastAfterFrame) && context.Execution.IsObservationCurrent(lastAfterFrame)
-                    ? lastAfterFrame : await ReadFreshMapFrameAsync(context, lastAfterFrame, token);
-                await context.Input.PressKeyAsync(escFrame, GameKey.Escape, token);
+                await PressEscapeSafeAsync(context, lastAfterFrame, token);
             }
             else if (lastAction == PinPanelAction.AbortForbidden)
             {
@@ -357,8 +445,17 @@ internal sealed class RouteMarkers(bool eggs, bool kibo, string? logDirectory,
         catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }
         catch (Exception ex)
         {
-            context.Log($"地图自动标点未完成（不影响继续扫图）：{ex.Message}");
+            context.Log(createSent
+                ? $"已发送创建地图标记，后续复核未完成（不重复创建）：{ex.Message}"
+                : $"地图自动标点未完成（不影响继续扫图）：{ex.Message}");
         }
+    }
+
+    private static async Task PressEscapeSafeAsync(TaskContext context, FrameSnapshot current, CancellationToken token)
+    {
+        var escFrame = NavigationSession.Fresh(current) && context.Execution.IsObservationCurrent(current)
+            ? current : await ReadFreshMapFrameAsync(context, current, token);
+        await context.Input.PressKeyAsync(escFrame, GameKey.Escape, token);
     }
 
     private static async Task<FrameSnapshot> ReadFreshMapFrameAsync(TaskContext context, FrameSnapshot previous, CancellationToken token)
@@ -367,8 +464,9 @@ internal sealed class RouteMarkers(bool eggs, bool kibo, string? logDirectory,
         waitBudget.CancelAfter(TimeSpan.FromSeconds(3));
         var since = System.Diagnostics.Stopwatch.GetElapsedTime(0);
         if (since < previous.SystemTimestamp) since = previous.SystemTimestamp;
-        return await context.Frames.ReadForInputCheckAsync(since, waitBudget.Token)
+        var fresh = await context.Frames.ReadForInputCheckAsync(since, waitBudget.Token)
             ?? await context.Frames.ReadAfterAsync(since, waitBudget.Token);
+        return fresh ?? throw new InputUnavailableException("读取地图新帧超时");
     }
 
     private bool SaveAutoPinDiagnostic(FrameSnapshot frame)

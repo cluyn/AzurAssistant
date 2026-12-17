@@ -473,6 +473,10 @@ public sealed class RouteTask(INavigationRecognizer recognizer, RouteDefinition 
                     checkInitialRiding = false;
                     if (action.Kind is "ascend" or "descend")
                     {
+                        var reuseFlightContext = context.SmoothHumanizedMode && stepRetries == 0 && session.Flying
+                            && mover is not null && pendingScreenshots?.HasPending != true;
+                        if (reuseFlightContext)
+                            prepared = mover!.TryGetLiftPreparation(activeMapId);
                         var remaining = TimeSpan.FromSeconds(action.Seconds!.Value) - liftApplied;
                         if (remaining > TimeSpan.Zero)
                         {
@@ -484,6 +488,12 @@ public sealed class RouteTask(INavigationRecognizer recognizer, RouteDefinition 
                         {
                             // Recovery may start on the map after the lift has already finished.
                             await session.PrepareRouteAsync(token, activeMapId, recoveringStep: true);
+                        }
+                        if (reuseFlightContext && session.Flying)
+                        {
+                            mover!.InvalidateAfterLift(activeMapId);
+                            finalArrival = null;
+                            return;
                         }
                     }
                     else await riding.ExecuteAsync(action, activeMapId, token, prepared,

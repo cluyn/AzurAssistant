@@ -64,7 +64,10 @@ public sealed class MenuRecovery(IDailyUiRecognizer recognizer, DailyUiTiming? t
                 try { await context.Input.PressKeyAsync(current.Frame, GameKey.Escape, token); presses++; }
                 catch (ObservationInvalidatedException) { continue; }
                 finally { context.Input.ReleaseAll(); }
-                await context.Execution.DelayAsync(pace.ActionSettle, token);
+                var recoveryDelay = context.SmoothHumanizedMode && pace.ActionSettle > TimeSpan.FromMilliseconds(250)
+                    ? TimeSpan.FromMilliseconds(250)
+                    : pace.ActionSettle;
+                await context.Execution.DelayAsync(recoveryDelay, token);
             }
         }
         catch (UiStepException ex) { return new(false, $"恢复未完成（{presses}/5）：{ex.Message}"); }

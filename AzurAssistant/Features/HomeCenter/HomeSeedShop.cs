@@ -96,7 +96,13 @@ internal sealed class HomeSeedShop(TaskContext context, IDailyUiRecognizer daily
                 // Keep the pointer over the list by dragging within the gutter between cards.
                 frame = await WaitAsync("确认小铺可滚动列表", IsShop, token);
                 var beforeScroll = StockGrid(frame);
-                frame = await WaitAsync("刷新拖动前画面", IsShop, token);
+                var frameAge = Now - frame.SystemTimestamp;
+                if (!context.SmoothHumanizedMode
+                    || frameAge < TimeSpan.Zero || frameAge >= TimeSpan.FromMilliseconds(650)
+                    || !context.Execution.IsObservationCurrent(frame) || !IsShop(frame))
+                {
+                    frame = await WaitAsync("刷新拖动前画面", IsShop, token);
+                }
                 await ActAsync(frame, (f, ct) => context.Input.DragAsync(f, new(268, 882), new(268, 517), ct), token);
                 var afterScroll = await WaitForStockGridAsync("确认拖动后的小铺", token);
                 if (beforeScroll.SequenceEqual(afterScroll))

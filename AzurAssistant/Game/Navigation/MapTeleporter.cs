@@ -9,8 +9,10 @@ public sealed class MapTeleporter(TaskContext context, INavigationRecognizer rec
 {
     private Task<NavigationObservation> WaitAsync(Func<NavigationObservation, bool> accept, string step,
         CancellationToken token, double timeoutSeconds = 12, double stableMilliseconds = 500,
-        NavigationStability stability = NavigationStability.Target) =>
-        session.WaitAsync(accept, step, token, timeoutSeconds, stableMilliseconds, stability, teleportOnly: true, observationOnly: true);
+        NavigationStability stability = NavigationStability.Target, bool requestFreshFrame = false,
+        Func<NavigationObservation, bool>? acceptImmediately = null) =>
+        session.WaitAsync(accept, step, token, timeoutSeconds, stableMilliseconds, stability, teleportOnly: true, observationOnly: true,
+            requestFreshFrame: requestFreshFrame, acceptImmediately: acceptImmediately);
 
     private Task ActAsync(NavigationObservation source, Func<NavigationObservation, bool> accept,
         Func<NavigationObservation, CancellationToken, Task> action, string step, CancellationToken token,
@@ -41,11 +43,13 @@ public sealed class MapTeleporter(TaskContext context, INavigationRecognizer rec
         }
         if (current.Page == NavigationPage.MainMenu) current = await session.EnsureWorldAsync(token);
         var escapedLocalMap = false;
+        var retriedWorldMapOpen = false;
         for (var transition = 0; transition < 6; transition++)
         {
             if (Displayed(current) == mapId && current.Page is NavigationPage.LocalMap or NavigationPage.TeleportDetail or NavigationPage.OverlapChoices) break;
             var openingFromWorld = current.Page == NavigationPage.World;
             var previousMap = Displayed(current);
+            var previousReg = current.Registration;
             var expectWorldMap = false;
             var expectEscapedLocalMap = false;
             var expectedLocalMap = previousMap;
@@ -53,14 +57,14 @@ public sealed class MapTeleporter(TaskContext context, INavigationRecognizer rec
             {
                 await session.ActAsync(current, o => o.Page == NavigationPage.World,
                     (o, ct) => context.Input.PressKeyAsync(o.Frame, GameKey.Map, ct), "打开当前地图", token,
-                    stability: NavigationStability.Page, stableMilliseconds: 500, observeForInput: recognizer.ObserveWorldPageAsync);
+                    stability: NavigationStability.Page, stableMilliseconds: context.SmoothHumanizedMode ? 220 : 500, observeForInput: recognizer.ObserveWorldPageAsync);
             }
             else if (current.Page == NavigationPage.WorldMap)
             {
                 expectedLocalMap = mapId;
                 if (current.WorldRegion is null)
                     current = await WaitAsync(o => o.Page == NavigationPage.WorldMap && o.WorldRegion is not null,
-                        $"等待世界地图上的{map.Name}入口", token);
+                        $"等待世界地图上的{map.Name}入口", token, requestFreshFrame: context.SmoothHumanizedMode);
                 await ActAsync(current, o => o.Page == NavigationPage.WorldMap && o.WorldRegion is not null,
                     (o, ct) => context.Input.ClickAsync(o.Frame, o.WorldRegion!.Value, ct), "切换至" + map.Name, token);
             }
@@ -87,6 +91,24 @@ public sealed class MapTeleporter(TaskContext context, INavigationRecognizer rec
             }
             else throw new NavigationException("当前页面没有可确认的地图切换入口。");
             // A changed page alone can be an unfinished transition. Require the requested destination state.
+            // If clicking WorldMapButton stays completely static on the same LocalMap for 2.5s under smooth mode,
+            // fall out early once for a controlled retry instead of burning the full 12s wait.
+            TimeSpan? staticLocalSince = null;
+            bool StaticWorldMapNoResponse(NavigationObservation o)
+            {
+                if (!expectWorldMap || !context.SmoothHumanizedMode || retriedWorldMapOpen) return false;
+                var sameStatic = o.Page == NavigationPage.LocalMap
+                    && Displayed(o) == previousMap
+                    && o.WorldMapButton is not null
+                    && (previousReg is null || o.Registration is null || MapDragPlanner.Displacement(previousReg, o.Registration) < 4);
+                if (!sameStatic)
+                {
+                    staticLocalSince = null;
+                    return false;
+                }
+                staticLocalSince ??= o.Frame.SystemTimestamp;
+                return o.Frame.SystemTimestamp - staticLocalSince.Value >= TimeSpan.FromSeconds(2.5);
+            }
             current = await WaitAsync(o => expectWorldMap
                     ? o.Page == NavigationPage.WorldMap && o.WorldRegion is not null
                     : expectEscapedLocalMap
@@ -100,7 +122,15 @@ public sealed class MapTeleporter(TaskContext context, INavigationRecognizer rec
                 expectWorldMap ? $"等待世界地图上的{map.Name}入口"
                     : expectEscapedLocalMap ? "等待返回大世界或恢复地图入口"
                     : "确认地图切换结果",
-                token, stability: expectEscapedLocalMap ? NavigationStability.Page : NavigationStability.Target);
+                token, stability: expectEscapedLocalMap ? NavigationStability.Page : NavigationStability.Target,
+                requestFreshFrame: context.SmoothHumanizedMode,
+                acceptImmediately: StaticWorldMapNoResponse);
+            if (expectWorldMap && current.Page != NavigationPage.WorldMap)
+            {
+                retriedWorldMapOpen = true;
+                context.Log("点击世界地图入口后 2.5 秒画面未变化，重新尝试切换世界地图");
+                continue;
+            }
             // Only this stable frame precedes both the region switch and the first pan.
             if (openingFromWorld) session.ObserveDepartureMap?.Invoke(current.Frame);
         }
@@ -218,6 +248,7 @@ public sealed class MapTeleporter(TaskContext context, INavigationRecognizer rec
         var origin = 0;
         var originsTried = 1;
         var unmoved = 0;
+        var originFailures = new int[MapDragPlanner.OriginCount];
         var noProgress = 0;
         for (var drag = 0; current.Page == NavigationPage.LocalMap && current.TeleportIcon is null; drag++)
         {
@@ -225,6 +256,7 @@ public sealed class MapTeleporter(TaskContext context, INavigationRecognizer rec
             var gesture = MapDragPlanner.Plan(transform, target.X, target.Y, origin);
             if (gesture is null) throw new NavigationException("目标区域已居中，但未识别到目标传送图标；未按推算坐标盲点。" + current.Diagnostic);
             MapImageMatch? beforeDrag = null;
+            var interruptedDrag = false;
             var generation = context.Execution.Generation;
             await ActAsync(current, o => o.Page == NavigationPage.LocalMap && correctMap(o) && o.Registration is not null,
                 async (o, ct) =>
@@ -239,34 +271,58 @@ public sealed class MapTeleporter(TaskContext context, INavigationRecognizer rec
                     {
                         // Some of the drag may already have moved the map. Re-register before planning another gesture.
                         ct.ThrowIfCancellationRequested();
+                        interruptedDrag = true;
                         context.Log("地图拖动期间观察帧到期，鼠标已松开，重新确认实际视口");
                     }
                 }, "向目标移动地图视口", token, NavigationStability.Registration);
-            await context.Execution.DelayAsync(TimeSpan.FromMilliseconds(300), token);
+            var useFastSettle = context.SmoothHumanizedMode && !interruptedDrag && generation == context.Execution.Generation;
+            await context.Execution.DelayAsync(TimeSpan.FromMilliseconds(useFastSettle ? 140 : 300), token);
             current = await WaitAsync(o => o.Page == NavigationPage.LocalMap && correctMap(o) && o.Registration is not null,
-                "拖动后重新定位地图", token, stability: NavigationStability.Registration);
+                "拖动后重新定位地图", token,
+                stableMilliseconds: useFastSettle ? 300 : 500,
+                stability: NavigationStability.Registration,
+                requestFreshFrame: useFastSettle);
             if (current.TeleportIcon is not null) break;
             if (generation != context.Execution.Generation)
-            { unmoved = noProgress = 0; originsTried = 1; continue; }
+            { unmoved = noProgress = 0; originsTried = 1; Array.Clear(originFailures); continue; }
             var displacement = MapDragPlanner.Displacement(beforeDrag!, current.Registration!);
             var remaining = MapDragPlanner.TargetDistance(current.Registration!, target.X, target.Y);
             var progress = MapDragPlanner.TargetDistance(beforeDrag!, target.X, target.Y) - remaining;
             context.Log($"拖动反馈：底图移动 {displacement:F1} 像素，接近目标 {progress:F1} 像素，目标距视口中心 {remaining:F1} 像素");
             if (displacement < 4)
             {
+                if (interruptedDrag) continue;
                 noProgress = 0;
-                if (++unmoved < 2) continue;
-                if (originsTried == MapDragPlanner.OriginCount)
-                    throw new NavigationException("已尝试3个拖动起点（每处连续2次），地图仍未移动；可能已到边界或交互遮挡。");
-                origin = (origin + 1) % MapDragPlanner.OriginCount;
-                originsTried++;
-                unmoved = 0;
-                context.Log($"连续两次拖动后底图未移动，更换为起点 {origin + 1}，保持朝目标的拖动方向");
+                if (context.SmoothHumanizedMode)
+                {
+                    originFailures[origin]++;
+                    if (originFailures.All(count => count >= 2))
+                        throw new NavigationException("已尝试3个拖动起点（每处2次），地图仍未移动；可能已到边界或交互遮挡。");
+                    var nextOrigin = (origin + 1) % MapDragPlanner.OriginCount;
+                    for (var step = 0; step < MapDragPlanner.OriginCount; step++)
+                    {
+                        var candidate = (origin + 1 + step) % MapDragPlanner.OriginCount;
+                        if (originFailures[candidate] < 2) { nextOrigin = candidate; break; }
+                    }
+                    origin = nextOrigin;
+                    context.Log($"本次拖动后底图未移动，提前切换为起点 {origin + 1}，保持朝目标的拖动方向");
+                }
+                else
+                {
+                    if (++unmoved < 2) continue;
+                    if (originsTried == MapDragPlanner.OriginCount)
+                        throw new NavigationException("已尝试3个拖动起点（每处连续2次），地图仍未移动；可能已到边界或交互遮挡。");
+                    origin = (origin + 1) % MapDragPlanner.OriginCount;
+                    originsTried++;
+                    unmoved = 0;
+                    context.Log($"连续两次拖动后底图未移动，更换为起点 {origin + 1}，保持朝目标的拖动方向");
+                }
             }
             else
             {
                 unmoved = 0;
                 originsTried = 1;
+                Array.Clear(originFailures);
                 noProgress = progress < 8 ? noProgress + 1 : 0;
                 if (noProgress >= 2)
                     throw new NavigationException("底图已移动，但连续两次未接近目标；请检查地图边界或缩放状态。");

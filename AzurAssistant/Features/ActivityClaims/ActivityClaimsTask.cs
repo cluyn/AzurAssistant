@@ -17,11 +17,11 @@ public sealed class ActivityClaimsTask(IDailyUiRecognizer recognizer, DailyUiTim
             var page = await nav.EnterFromMenuAsync("menu-entry", "打开日常周常", token,
                 pages: [DailyPage.ActivityDay, DailyPage.ActivityWeek]);
             if (page.Ui.Page != DailyPage.ActivityDay)
-                page = await nav.TransitionAsync(page, "day-label", "切换日常活跃", token, pages: [DailyPage.ActivityDay]);
+                page = await nav.TransitionAsync(page, "day-label", "切换日常活跃", token, overlapSettle: true, pages: [DailyPage.ActivityDay]);
             page = await ClaimPageAsync(page);
-            page = await nav.TransitionAsync(page, "week-label", "切换周常活跃", token, pages: [DailyPage.ActivityWeek]);
+            page = await nav.TransitionAsync(page, "week-label", "切换周常活跃", token, overlapSettle: true, pages: [DailyPage.ActivityWeek]);
             page = await ClaimPageAsync(page);
-            await nav.TransitionAsync(page, "close", "关闭日常周常", token, pages: [DailyPage.Menu]);
+            await nav.TransitionAsync(page, "close", "关闭日常周常", token, overlapSettle: true, pages: [DailyPage.Menu]);
             var endpoint = await nav.FinishAtBoundaryAsync(keepMenuOpen, token);
             return new(true, $"日常与周常当前可领取奖励处理完成，{endpoint}");
         }

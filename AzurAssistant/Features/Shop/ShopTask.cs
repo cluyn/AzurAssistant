@@ -21,13 +21,13 @@ public sealed class ShopTask(IDailyUiRecognizer recognizer, DailyUiTiming timing
                     DailyPage.ShopFeatured, DailyPage.ShopLimited);
                 if (page.Ui.Page == DailyPage.Shop)
                     page = await nav.TransitionAsync(page, "featured-tab", "选择甄选星品", token,
-                        pages: [DailyPage.ShopFeatured, DailyPage.ShopLimited]);
+                        overlapSettle: true, pages: [DailyPage.ShopFeatured, DailyPage.ShopLimited]);
             }
             if (page.Ui.Page == DailyPage.ShopFeatured)
             {
                 page = await FindTabAsync(page, "limited-tab", "限时珍藏", new(1770, 149), new(803, 149), DailyPage.ShopLimited);
                 if (page.Ui.Page == DailyPage.ShopFeatured)
-                    page = await nav.TransitionAsync(page, "limited-tab", "选择限时珍藏", token, pages: [DailyPage.ShopLimited]);
+                    page = await nav.TransitionAsync(page, "limited-tab", "选择限时珍藏", token, overlapSettle: true, pages: [DailyPage.ShopLimited]);
             }
             page = await nav.WaitAsync("确认限时珍藏第一格", token, "first-slot-ready", DailyPage.ShopLimited);
             // A rendered price proves that a paid item occupies the first slot. Empty/loading tiles prove nothing.
@@ -45,7 +45,7 @@ public sealed class ShopTask(IDailyUiRecognizer recognizer, DailyUiTiming timing
                 else page = reward;
                 claimed = true;
             }
-            await nav.TransitionAsync(page, "close", "关闭商城", token, pages: [DailyPage.Menu, DailyPage.World]);
+            await nav.TransitionAsync(page, "close", "关闭商城", token, overlapSettle: true, pages: [DailyPage.Menu, DailyPage.World]);
             var endpoint = await nav.FinishAtBoundaryAsync(keepMenuOpen, token);
             return new(true, (claimed ? "已领取每日惊喜盒子，" : "今日商城免费奖励已领取，") + endpoint);
         }

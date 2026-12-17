@@ -162,13 +162,28 @@ internal sealed class HomeBuildingSession(
         throw error ?? new UiStepException("关闭后未回到建筑列表：未识别到关闭键或建筑列表");
     }
 
+    internal static bool IsBuildingsListStable(ObservedUi first, ObservedUi second)
+    {
+        if (first.Ui.Page != DailyPage.Buildings || second.Ui.Page != DailyPage.Buildings || !second.Ui.Has("shelf"))
+            return false;
+        var a = NumberedTargets(first, "building-no:");
+        var b = NumberedTargets(second, "building-no:");
+        if (a.Count == 0 || a.Count != b.Count) return false;
+        foreach (var (number, point) in a)
+        {
+            if (!b.TryGetValue(number, out var other) || Math.Abs(point.Y - other.Y) > 3)
+                return false;
+        }
+        return true;
+    }
+
     public async Task<(ObservedUi Page, bool Interrupted)> DragBuildingsListAsync(ObservedUi page, ClientPoint from, ClientPoint to,
         string step, CancellationToken token)
     {
         page = await RefreshBuildingsBeforeDragAsync(step, token);
         try
         {
-            return (await navigator.DragRowAsync(page, from, to, step, token), false);
+            return (await navigator.DragRowAsync(page, from, to, step, token, IsBuildingsListStable), false);
         }
         catch (InterruptedDragException ex) when (ex.InnerException?.GetType() == typeof(InputUnavailableException)
             && !IsAgeOnlyObservationFailure(ex))
@@ -184,14 +199,14 @@ internal sealed class HomeBuildingSession(
             page = await RefreshBuildingsBeforeDragAsync(step, token);
             try
             {
-                return (await navigator.DragRowAsync(page, from, to, step, token), false);
+                return (await navigator.DragRowAsync(page, from, to, step, token, IsBuildingsListStable), false);
             }
             catch (Exception retryError) when (retryError is InterruptedDragException or InputUnavailableException
                 && IsAgeOnlyObservationFailure(retryError))
             {
                 var qualified = await TryWaitForQualifiedObservationAsync(step, page, token);
                 if (qualified is null) throw;
-                return (await navigator.DragRowAsync(qualified, from, to, step, token), false);
+                return (await navigator.DragRowAsync(qualified, from, to, step, token, IsBuildingsListStable), false);
             }
         }
     }

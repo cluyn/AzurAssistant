@@ -19,7 +19,7 @@ public sealed class BattlePassTask(IDailyUiRecognizer recognizer, DailyUiTiming?
                 page = await nav.TransitionAsync(page, "season-open", "开启本期游记", token, allowRetry: false,
                     pages: [DailyPage.PassTasks, DailyPage.PassRewards]);
             if (page.Ui.Page != DailyPage.PassTasks)
-                page = await nav.TransitionAsync(page, "tasks-label", "切换通行证任务栏", token, pages: [DailyPage.PassTasks]);
+                page = await nav.TransitionAsync(page, "tasks-label", "切换通行证任务栏", token, overlapSettle: true, pages: [DailyPage.PassTasks]);
             if (page.Ui.Has("claim-all"))
             {
                 page = await nav.TransitionAsync(page, "claim-all", "一键领取通行证任务经验", token, allowRetry: false,
@@ -36,7 +36,7 @@ public sealed class BattlePassTask(IDailyUiRecognizer recognizer, DailyUiTiming?
                 context.Log("已确认通行证任务经验领取后的完成布局");
             }
             else if (!page.Ui.Has("empty-unlocked")) throw new UiStepException("通行证任务经验状态不明");
-            page = await nav.TransitionAsync(page, "rewards-label", "切换通行证奖励栏", token, pages: [DailyPage.PassRewards]);
+            page = await nav.TransitionAsync(page, "rewards-label", "切换通行证奖励栏", token, overlapSettle: true, pages: [DailyPage.PassRewards]);
             if (page.Ui.Has("claim-all"))
             {
                 var claimFrame = page.Frame;
@@ -50,7 +50,7 @@ public sealed class BattlePassTask(IDailyUiRecognizer recognizer, DailyUiTiming?
                 context.Log("已确认通行证奖励弹窗及领取后的完成布局");
             }
             else if (!page.Ui.Has("empty-unlocked")) throw new UiStepException("通行证奖励状态不明");
-            await nav.TransitionAsync(page, "close", "关闭通行证并返回主菜单", token, pages: [DailyPage.Menu]);
+            await nav.TransitionAsync(page, "close", "关闭通行证并返回主菜单", token, overlapSettle: true, pages: [DailyPage.Menu]);
             var endpoint = await nav.FinishAtBoundaryAsync(keepMenuOpen, token);
             return new(true, $"通行证当前可领取经验与奖励处理完成，{endpoint}");
         }

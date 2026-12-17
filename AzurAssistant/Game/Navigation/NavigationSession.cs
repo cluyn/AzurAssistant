@@ -103,6 +103,17 @@ public sealed partial class NavigationSession(TaskContext context, INavigationRe
                     : await recognizer.ObserveAsync(frame, deadline.Token);
                 await context.Execution.WaitAsync(deadline.Token);
                 CheckMovementGeneration();
+                if (observation.Frame.Id > frame.Id && observation.Frame.SystemTimestamp > frame.SystemTimestamp
+                    && observation.Frame.SameViewport(frame))
+                {
+                    frame = observation.Frame;
+                    if (frame.Id > _lastId && frame.SystemTimestamp > _after)
+                    {
+                        _after = frame.SystemTimestamp;
+                        _lastId = frame.Id;
+                    }
+                    ObserveFrame?.Invoke(frame);
+                }
                 if (generation != context.Execution.Generation || !context.Execution.IsObservationCurrent(frame))
                 { diagnostic = "识别期间任务或视口已变化"; previous = null; continue; }
                 if (!(observationOnly ? Fresh(frame, 2000) : Fresh(frame)))

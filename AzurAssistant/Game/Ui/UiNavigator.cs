@@ -89,6 +89,10 @@ internal sealed class UiNavigator(TaskContext context, IDailyUiRecognizer recogn
 
     public async Task<ObservedUi> DragRowAsync(ObservedUi source, ClientPoint from, ClientPoint to, string step, CancellationToken token,
         params DailyPage[] revealedPages)
+        => await DragRowAsync(source, from, to, step, token, isStable: null, revealedPages);
+
+    public async Task<ObservedUi> DragRowAsync(ObservedUi source, ClientPoint from, ClientPoint to, string step, CancellationToken token,
+        Func<ObservedUi, ObservedUi, bool>? isStable, params DailyPage[] revealedPages)
     {
         var page = source.Ui.Page;
         using var deadline = context.Execution.CreateDeadline(token);
@@ -122,14 +126,77 @@ internal sealed class UiNavigator(TaskContext context, IDailyUiRecognizer recogn
         }
         _after = Now;
         context.Log(step);
+        DailyPage[] expectedPages = [page, .. revealedPages];
+        if (isStable is not null && context.SmoothHumanizedMode)
+        {
+            var settled = await TryWaitForDraggedStableAsync(expectedPages, isStable, token);
+            if (settled is not null) return settled;
+            return await WaitAsync(step + "后确认页面", token, null, expectedPages);
+        }
         await context.Execution.DelayAsync(timing.ActionSettle, token);
-        return await WaitAsync(step + "后确认页面", token, null, [page, .. revealedPages]);
+        return await WaitAsync(step + "后确认页面", token, null, expectedPages);
+    }
+
+    private async Task<ObservedUi?> TryWaitForDraggedStableAsync(DailyPage[] expectedPages,
+        Func<ObservedUi, ObservedUi, bool> isStable, CancellationToken token)
+    {
+        await context.Execution.DelayAsync(TimeSpan.FromMilliseconds(250), token);
+        using var budget = context.Execution.CreateDeadline(token);
+        budget.CancelAfter(TimeSpan.FromMilliseconds(2500));
+        var generation = context.Execution.Generation;
+        ObservedUi? anchor = null;
+        try
+        {
+            while (true)
+            {
+                await context.Execution.WaitAsync(budget.Token);
+                if (generation != context.Execution.Generation) return null;
+                var frame = await context.Frames.ReadForInputCheckAsync(_after, budget.Token)
+                    ?? await context.Frames.ReadAfterAsync(_after, budget.Token);
+                await context.Execution.WaitAsync(budget.Token);
+                if (generation != context.Execution.Generation) return null;
+                if (frame.SystemTimestamp <= _after || frame.Id <= _lastId || !Fresh(frame) || !context.Execution.IsObservationCurrent(frame))
+                {
+                    await context.Execution.DelayAsync(TimeSpan.FromMilliseconds(45), budget.Token);
+                    continue;
+                }
+                _after = frame.SystemTimestamp;
+                _lastId = frame.Id;
+                var ui = await recognizer.ObserveAsync(frame, budget.Token);
+                budget.Token.ThrowIfCancellationRequested();
+                await context.Execution.WaitAsync(budget.Token);
+                if (generation != context.Execution.Generation || !context.Execution.IsObservationCurrent(frame)) return null;
+                var current = new ObservedUi(frame, ui);
+                LastObservedUi = current;
+                if (ui.Page != DailyPage.Menu) _menu.Clear();
+                if (!Fresh(frame) || !expectedPages.Contains(ui.Page))
+                {
+                    anchor = null;
+                    await context.Execution.DelayAsync(TimeSpan.FromMilliseconds(55), budget.Token);
+                    continue;
+                }
+                if (anchor is null || !anchor.Frame.SameViewport(frame) || !isStable(anchor, current))
+                {
+                    anchor = current;
+                }
+                else if (current.Frame.Id > anchor.Frame.Id
+                    && current.Frame.SystemTimestamp - anchor.Frame.SystemTimestamp >= TimeSpan.FromMilliseconds(350))
+                {
+                    return current;
+                }
+                await context.Execution.DelayAsync(TimeSpan.FromMilliseconds(55), budget.Token);
+            }
+        }
+        catch (OperationCanceledException) when (!token.IsCancellationRequested)
+        {
+            return null;
+        }
     }
 
     public async Task<ObservedUi> TransitionAsync(ObservedUi source, string? actionTarget, string step,
         CancellationToken token, string? resultTarget = null, int offsetY = 0, bool allowRetry = true,
         Func<ObservedUi, CancellationToken, Task<bool>>? accept = null, TimeSpan? timeout = null,
-        TimeSpan? settle = null, bool allowSourceRefresh = true, params DailyPage[] pages)
+        TimeSpan? settle = null, bool allowSourceRefresh = true, bool overlapSettle = false, params DailyPage[] pages)
     {
         if (_failedActions.Contains((source.Ui.Page, actionTarget))) throw new UiStepException($"{step}：此前操作未完成");
         LastSendFrameAge = null;
@@ -139,14 +206,14 @@ internal sealed class UiNavigator(TaskContext context, IDailyUiRecognizer recogn
             || source.Ui.Page == DailyPage.World && actionTarget is null && pages.Contains(DailyPage.Menu));
         // Some actions depend on evidence outside the page targets. Let their caller revalidate it after invalidation.
         source = await SendAsync(source, actionTarget, step, token, offsetY, permitRefresh: allowSourceRefresh);
-        try { return await WaitCoreAsync(step, token, resultTarget, pages, source, actionTarget, offsetY, allowRetry, accept, watch, timeout, settle); }
+        try { return await WaitCoreAsync(step, token, resultTarget, pages, source, actionTarget, offsetY, allowRetry, accept, watch, timeout, settle, overlapSettle); }
         catch (UiStepException) { _failedActions.Add((source.Ui.Page, actionTarget)); throw; }
     }
 
     private async Task<ObservedUi> WaitCoreAsync(string step, CancellationToken token, string? target, DailyPage[] pages,
         ObservedUi? origin = null, string? actionTarget = null, int offsetY = 0, bool allowRetry = true,
         Func<ObservedUi, CancellationToken, Task<bool>>? accept = null, bool watchCombat = false, TimeSpan? timeout = null,
-        TimeSpan? settle = null)
+        TimeSpan? settle = null, bool overlapSettle = false)
     {
         var limit = timeout ?? timing.StepTimeout;
         var settleFor = settle ?? timing.ActionSettle;
@@ -156,6 +223,10 @@ internal sealed class UiNavigator(TaskContext context, IDailyUiRecognizer recogn
         var stableSince = TimeSpan.Zero;
         var actionAt = origin is null ? context.Execution.Elapsed : _sentAt;
         var readyAt = origin is null ? actionAt : actionAt + settleFor;
+        var canOverlap = overlapSettle && context.SmoothHumanizedMode && origin is not null && accept is null;
+        var observeAt = canOverlap
+            ? (actionAt + TimeSpan.FromMilliseconds(250) < readyAt ? actionAt + TimeSpan.FromMilliseconds(250) : readyAt)
+            : readyAt;
         var generation = context.Execution.Generation;
         var canRetry = origin is not null && allowRetry;
         var retryReason = origin is null ? "只观察，未发送动作" : allowRetry ? "尚未满足原页持续稳定条件" : "本动作禁止重复执行";
@@ -165,7 +236,8 @@ internal sealed class UiNavigator(TaskContext context, IDailyUiRecognizer recogn
         {
             while (true)
             {
-                var early = watchCombat && context.Execution.Elapsed < readyAt;
+                var beforeReady = context.Execution.Elapsed < readyAt;
+                var early = (watchCombat || canOverlap) && beforeReady;
                 var frame = early ? await context.Frames.ReadForInputCheckAsync(_after, deadline.Token) : null;
                 frame ??= await context.Frames.ReadAfterAsync(_after, deadline.Token);
                 await context.Execution.WaitAsync(deadline.Token);
@@ -211,16 +283,20 @@ internal sealed class UiNavigator(TaskContext context, IDailyUiRecognizer recogn
                     canRetry = false;
                     retryReason = $"页面/锚点/视口改变或识别过期（{ui.Page}），不沿用原坐标补点";
                 }
-                if (Fresh(frame) && (ui.Page != DailyPage.Unknown || pages.Contains(DailyPage.Unknown)) && context.Execution.Elapsed >= readyAt)
+                var elapsedNow = context.Execution.Elapsed;
+                var readyReached = elapsedNow >= readyAt;
+                var canTrackEarly = canOverlap && !readyReached && elapsedNow >= observeAt
+                    && pages.Contains(ui.Page) && (target is null || ui.Has(target));
+                if (Fresh(frame) && (ui.Page != DailyPage.Unknown || pages.Contains(DailyPage.Unknown)) && (readyReached || canTrackEarly))
                 {
-                    var reuseMenu = origin is null && accept is null && ui.Page == DailyPage.Menu && pages.Contains(ui.Page)
+                    var reuseMenu = readyReached && origin is null && accept is null && ui.Page == DailyPage.Menu && pages.Contains(ui.Page)
                         && (target is null || ui.Has(target)) && _menu.CanReuse(frame, context.Execution);
                     if (!reuseMenu && (previous is null || !(pages.Contains(ui.Page) ? SameResult(previous, current, target) : Same(previous, current))))
                     {
                         previous = current;
                         stableSince = frame.SystemTimestamp;
                     }
-                    else if (reuseMenu || frame.SystemTimestamp - stableSince >= timing.StableDuration)
+                    else if (readyReached && (reuseMenu || frame.SystemTimestamp - stableSince >= timing.StableDuration))
                     {
                         if (pages.Contains(ui.Page) && (target is null || ui.Has(target)))
                         {
@@ -244,7 +320,11 @@ internal sealed class UiNavigator(TaskContext context, IDailyUiRecognizer recogn
                             context.Log($"{step}：页面仍未切换，再试一次");
                             try { await SendAsync(current, actionTarget, step, deadline.Token, offsetY, permitRefresh: false); }
                             catch (ObservationInvalidatedException) { retryReason = "暂停打断补点，取消重试并重新观察结果"; }
+                            actionAt = _sentAt;
                             readyAt = _sentAt + settleFor;
+                            observeAt = canOverlap
+                                ? (actionAt + TimeSpan.FromMilliseconds(250) < readyAt ? actionAt + TimeSpan.FromMilliseconds(250) : readyAt)
+                                : readyAt;
                             previous = null;
                         }
                     }
@@ -316,7 +396,7 @@ internal sealed class UiNavigator(TaskContext context, IDailyUiRecognizer recogn
     {
         var current = await WaitAsync("确认大世界或主菜单", token, null, DailyPage.World, DailyPage.Menu);
         if (current.Ui.Page == DailyPage.Menu) return current;
-        return await TransitionAsync(current, null, "打开主菜单", token, pages: [DailyPage.Menu]);
+        return await TransitionAsync(current, null, "打开主菜单", token, overlapSettle: true, pages: [DailyPage.Menu]);
     }
 
     public Task<ObservedUi> EnterFromMenuAsync(string target, string step, CancellationToken token,
@@ -327,7 +407,7 @@ internal sealed class UiNavigator(TaskContext context, IDailyUiRecognizer recogn
             var menu = await OpenMenuAsync(token);
             if (!menu.Ui.Has(target))
                 menu = await WaitAsync(step + "前确认主菜单入口", token, target, DailyPage.Menu);
-            return await TransitionAsync(menu, target, step, token, resultTarget, accept: accept, pages: pages);
+            return await TransitionAsync(menu, target, step, token, resultTarget, accept: accept, overlapSettle: accept is null, pages: pages);
         }
         return combat is null ? Enter() : combat.EnterAsync(context, Enter, token);
     }
@@ -454,10 +534,10 @@ internal sealed class UiNavigator(TaskContext context, IDailyUiRecognizer recogn
                 case DailyPage.World: return "已返回大世界";
                 case DailyPage.Menu:
                     if (keepMenuOpen) return "已保留主菜单";
-                    await TransitionAsync(current, null, "关闭主菜单", token, pages: [DailyPage.World]);
+                    await TransitionAsync(current, null, "关闭主菜单", token, overlapSettle: true, pages: [DailyPage.World]);
                     return "已返回大世界";
                 case DailyPage.Mail:
-                    await TransitionAsync(current, "mail-close", "关闭邮箱", token, pages: [DailyPage.Menu]);
+                    await TransitionAsync(current, "mail-close", "关闭邮箱", token, overlapSettle: true, pages: [DailyPage.Menu]);
                     break;
                 case DailyPage.MailReward:
                     await this.DismissRewardLayersAsync(current, "关闭邮件奖励", token, allowRetry: true, pages: [DailyPage.Mail]);

@@ -322,13 +322,13 @@ public sealed partial class NavigationSession
             if (!mapAlreadyOpen)
             {
                 var world = await WaitAsync(World, "松开移动键后确认大世界", ct, 4, pageStableMs, NavigationStability.Page,
-                    observationOnly: true, observe: recognizer.ObserveMapAnchorAsync);
+                    observationOnly: true, requestFreshFrame: smooth, observe: recognizer.ObserveMapAnchorAsync);
                 await ActAsync(world, World, (o, t) => Press(o, GameKey.Map, t), "打开地区地图重新定位", ct,
                     NavigationStability.Page, stableMilliseconds: actionStableMs, observeForInput: recognizer.ObserveWorldPageAsync);
             }
             context.Log("已松开移动键，等待地区地图地形与角色箭头同时稳定");
             var anchor = await WaitAsync(AnchorReady, "确认同图地形与唯一角色箭头", ct, 7, requireHeading ? 0 : arrowStableMs,
-                NavigationStability.MapPlayer, observationOnly: true, observe: recognizer.ObserveMapAnchorAsync,
+                NavigationStability.MapPlayer, observationOnly: true, requestFreshFrame: smooth, observe: recognizer.ObserveMapAnchorAsync,
                 acceptImmediately: o =>
                 {
                     CaptureShownMap(o);
@@ -363,7 +363,7 @@ public sealed partial class NavigationSession
                 _after = Now;
                 current = await WaitAsync(o => World(o) || MapOpen(o),
                     "自动标点后确认当前页面", ct, 4, closeStableMs, NavigationStability.Page, observationOnly: true,
-                    observe: recognizer.ObserveMapAnchorAsync);
+                    requestFreshFrame: smooth, observe: recognizer.ObserveMapAnchorAsync);
                 if (current.Page == NavigationPage.World)
                 {
                     var hud = await WorldForInputAsync(referenceFrame, ct);
@@ -395,6 +395,7 @@ public sealed partial class NavigationSession
                         ? MapOpen(o)
                         : page == NavigationPage.TeleportDetail && o.Page == NavigationPage.LocalMap && Registered(o)),
                     "确认关闭地图后的页面", ct, 4, closeStableMs, NavigationStability.Page, observationOnly: true,
+                    requestFreshFrame: smooth,
                     observe: onMapAnchorReady is null && page == NavigationPage.LocalMap
                         ? recognizer.ObserveWorldPageAsync
                         : recognizer.ObserveMapAnchorAsync);

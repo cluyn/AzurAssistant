@@ -22,11 +22,25 @@ internal sealed class HomeCraftWorkflow(UiNavigator navigator, HomeBuildingSessi
         var probedUnnamed = new HashSet<int>();
         try
         {
-            buildings = await ScanListForBuildingsAsync(buildings, pending, remaining, probedUnnamed, probeUnnamed: false, token);
-            if (remaining.Count > 0)
+            if (context.SmoothHumanizedMode)
             {
-                context.Log($"两轮按名称查找后仍缺：{DescribeRemaining(pending, remaining)}；开始尝试打开未识别的完整卡片，并以页内标题核对");
-                buildings = await ScanListForBuildingsAsync(buildings, pending, remaining, probedUnnamed, probeUnnamed: true, token);
+                var merged = await ScanListForBuildingsAsync(buildings, pending, remaining, probedUnnamed, probeUnnamed: true, token);
+                buildings = merged.Page;
+                if (remaining.Count > 0 && merged.NeedsConservativeRescan)
+                {
+                    context.Log($"单轮合并遍历存在中断或编号跳跃且仍缺：{DescribeRemaining(pending, remaining)}；执行保守补查");
+                    var rescan = await ScanListForBuildingsAsync(buildings, pending, remaining, probedUnnamed, probeUnnamed: true, token);
+                    buildings = rescan.Page;
+                }
+            }
+            else
+            {
+                buildings = (await ScanListForBuildingsAsync(buildings, pending, remaining, probedUnnamed, probeUnnamed: false, token)).Page;
+                if (remaining.Count > 0)
+                {
+                    context.Log($"两轮按名称查找后仍缺：{DescribeRemaining(pending, remaining)}；开始尝试打开未识别的完整卡片，并以页内标题核对");
+                    buildings = (await ScanListForBuildingsAsync(buildings, pending, remaining, probedUnnamed, probeUnnamed: true, token)).Page;
+                }
             }
             foreach (var building in pending.Where(item => remaining.Contains(item.Name)))
             {
@@ -42,10 +56,13 @@ internal sealed class HomeCraftWorkflow(UiNavigator navigator, HomeBuildingSessi
         }
     }
 
-    private async Task<ObservedUi> ScanListForBuildingsAsync(ObservedUi buildings, IReadOnlyList<HomeBuilding> pending,
-        HashSet<string> remaining, HashSet<int> probedUnnamed, bool probeUnnamed, CancellationToken token)
+    private async Task<(ObservedUi Page, bool NeedsConservativeRescan)> ScanListForBuildingsAsync(ObservedUi buildings,
+        IReadOnlyList<HomeBuilding> pending, HashSet<string> remaining, HashSet<int> probedUnnamed, bool probeUnnamed,
+        CancellationToken token)
     {
         var preferUp = ShouldStartUpward(buildings, remaining);
+        var needsRescan = false;
+        var seenNumbers = new HashSet<int>();
         // Down/up across the list, then reverse on the second pass. Skip any building still unfound.
         for (var pass = 0; pass < 2 && remaining.Count > 0; pass++)
         {
@@ -58,6 +75,8 @@ internal sealed class HomeCraftWorkflow(UiNavigator navigator, HomeBuildingSessi
             {
                 if (!buildings.Ui.Has("shelf"))
                     buildings = await navigator.WaitAsync("确认生产建筑列表已显示", token, "shelf", DailyPage.Buildings);
+                foreach (var n in HomeBuildingSession.NumberedTargets(buildings, "building-no:").Keys)
+                    seenNumbers.Add(n);
                 var openedNow = false;
                 if (await TryFindNamedPendingAsync(buildings, pending, remaining, triedNamed, token) is { } named)
                 {
@@ -91,16 +110,35 @@ internal sealed class HomeCraftWorkflow(UiNavigator navigator, HomeBuildingSessi
                 var dragStart = new ClientPoint(stationary == 0 ? 1120 : 790, down ? 785 : 445);
                 var dragEnd = dragStart with { Y = dragStart.Y + (down ? -distance : distance) };
                 context.Log(DescribeSearchIntent(pending, remaining, pass, down, afterClose: false));
-                (buildings, _) = await session.DragBuildingsListAsync(buildings, dragStart, dragEnd,
+                (buildings, var interrupted) = await session.DragBuildingsListAsync(buildings, dragStart, dragEnd,
                     down ? "向下查找生产建筑" : "向上查找生产建筑", token);
+                if (interrupted) needsRescan = true;
                 if (!buildings.Ui.Has("shelf"))
                     buildings = await navigator.WaitAsync("确认翻页后的生产建筑编号", token, "shelf", DailyPage.Buildings);
                 var after = HomeBuildingSession.NumberedTargets(buildings, "building-no:");
+                foreach (var n in after.Keys) seenNumbers.Add(n);
                 stationary = labels.Count == after.Count && labels.All(pair => after.TryGetValue(pair.Key, out var other)
                     && Math.Abs(pair.Value.Y - other.Y) <= 3) ? stationary + 1 : 0;
             }
         }
-        return buildings;
+        if (probeUnnamed && remaining.Count > 0)
+        {
+            if (TryFindUncachedCompleteCard(buildings, probedUnnamed) is not null)
+                needsRescan = true;
+            else if (seenNumbers.Count >= 2)
+            {
+                var ordered = seenNumbers.Order().ToArray();
+                for (var i = 1; i < ordered.Length; i++)
+                {
+                    if (ordered[i] - ordered[i - 1] > 1)
+                    {
+                        needsRescan = true;
+                        break;
+                    }
+                }
+            }
+        }
+        return (buildings, needsRescan);
     }
 
     private bool ShouldStartUpward(ObservedUi buildings, HashSet<string> remaining)
