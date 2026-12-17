@@ -13,7 +13,7 @@ namespace AzurAssistant.Features.Routes;
 
 internal enum PinPanelAction { None, Confirm, AbortForbidden, LimitReached }
 
-internal sealed record PinPanelDecision(PinPanelAction Action, ClientPoint? ClickPoint, string Reason);
+internal sealed record PinPanelDecision(PinPanelAction Action, ClientPoint? ClickPoint, string Reason, ClientPoint? IconPoint = null);
 
 internal sealed class RouteMarkerFound(NavigationObservation world, FrameSnapshot detected, bool egg, bool kibo,
     MapPosition? detectedPosition = null) : Exception
@@ -185,10 +185,13 @@ internal sealed class RouteMarkers(bool eggs, bool kibo, string? logDirectory,
         }
     }
 
-    private static readonly PixelRegion PinPanelOcrRegion = new(1280, 40, 630, 1020);
-    private static readonly (int Dx, int Dy)[] AutoPinOffsets = [(28, 0), (-28, 0), (0, 28)];
-    private static readonly string[] PinConfirmKeywords = ["确认标记", "添加标记", "放置标记", "确认", "确定", "保存"];
+    private static readonly PixelRegion PinPanelOcrRegion = new(1320, 20, 600, 1050);
+    private static readonly (int Dx, int Dy)[] AutoPinOffsets = [(34, 0), (-34, 0), (0, -34), (0, 34)];
+    private static readonly ClientPoint KiboPinIconPoint = new(1622, 217);
+    private static readonly string[] PinConfirmKeywords = ["创建", "确认标记", "添加标记", "放置标记", "确认", "确定", "保存"];
     private static readonly string[] PinForbiddenButtonWords = ["删除", "取消", "移除", "传送", "追踪"];
+    private static readonly System.Text.RegularExpressions.Regex PinCountRegex = new(
+        @"(?<used>\d+)\s*/\s*(?<limit>\d+)", System.Text.RegularExpressions.RegexOptions.CultureInvariant);
     private int _savedAutoPinDiag;
 
     internal static PinPanelDecision AnalyzePinPanel(IReadOnlyList<TextRegion> texts)
@@ -197,24 +200,38 @@ internal sealed class RouteMarkers(bool eggs, bool kibo, string? logDirectory,
             return new(PinPanelAction.None, null, "未识别到右侧面板文字");
 
         // Safety priority 1: NEVER interact with any panel containing teleport text.
+        var hasPinHeader = false;
         foreach (var r in texts)
         {
             if (string.IsNullOrWhiteSpace(r.Text)) continue;
             var compact = CompactText(r.Text);
             if (compact.Contains("传送", StringComparison.Ordinal))
                 return new(PinPanelAction.AbortForbidden, null, $"检测到禁止关键词（传送）：{r.Text.Trim()}");
+            if (compact.Contains("标记点", StringComparison.Ordinal)
+                || compact.Contains("创建标注", StringComparison.Ordinal)
+                || compact.Contains("点击输入标记名称", StringComparison.Ordinal))
+                hasPinHeader = true;
         }
 
-        // Safety priority 2: detect custom pin limit reached.
+        // Safety priority 2: detect custom pin limit reached (keyword or "(50/50)" counter).
         foreach (var r in texts)
         {
             if (string.IsNullOrWhiteSpace(r.Text)) continue;
             var compact = CompactText(r.Text);
             if (compact.Contains("上限", StringComparison.Ordinal) || compact.Contains("已满", StringComparison.Ordinal))
                 return new(PinPanelAction.LimitReached, null, $"地图标记已达上限：{r.Text.Trim()}");
+            if (compact.Contains("标注", StringComparison.Ordinal) || compact.Contains("标记", StringComparison.Ordinal))
+            {
+                var m = PinCountRegex.Match(compact);
+                if (m.Success
+                    && int.TryParse(m.Groups["used"].Value, out var used)
+                    && int.TryParse(m.Groups["limit"].Value, out var limit)
+                    && limit > 0 && used >= limit)
+                    return new(PinPanelAction.LimitReached, null, $"地图标记已达上限（{used}/{limit}）：{r.Text.Trim()}");
+            }
         }
 
-        // Priority 3: locate a safe confirm button in the lower right panel (Y >= 520).
+        // Priority 3: locate the safe confirm/create button in the lower right panel (Y >= 520).
         TextRegion? best = null;
         var bestExact = false;
         foreach (var r in texts)
@@ -235,10 +252,16 @@ internal sealed class RouteMarkers(bool eggs, bool kibo, string? logDirectory,
         if (best is not null)
         {
             var center = new ClientPoint((int)Math.Round(best.X + best.Width / 2), (int)Math.Round(best.Y + best.Height / 2));
-            return new(PinPanelAction.Confirm, center, $"识别到确认按钮：{best.Text.Trim()}");
+            return new(PinPanelAction.Confirm, center, $"识别到创建/确认按钮：{best.Text.Trim()}",
+                IconPoint: hasPinHeader ? KiboPinIconPoint : null);
         }
 
-        return new(PinPanelAction.None, null, "未检测到标点确认按钮");
+        // If another detail panel opened (e.g. clicking an existing marker or boss/resource node), dismiss and try another offset.
+        if (texts.Any(r => !string.IsNullOrWhiteSpace(r.Text) &&
+            (CompactText(r.Text).Contains("删除", StringComparison.Ordinal) || CompactText(r.Text).Contains("追踪", StringComparison.Ordinal))))
+            return new(PinPanelAction.AbortForbidden, null, "命中已有图标或非创建面板，跳过该偏移");
+
+        return new(PinPanelAction.None, null, "未检测到标点创建/确认按钮");
 
         static string CompactText(string text) => string.Concat(text.Trim().Where(c => !char.IsWhiteSpace(c)));
     }
@@ -286,9 +309,15 @@ internal sealed class RouteMarkers(bool eggs, bool kibo, string? logDirectory,
                 {
                     var clickFrame = NavigationSession.Fresh(afterFrame) && context.Execution.IsObservationCurrent(afterFrame)
                         ? afterFrame : await ReadFreshMapFrameAsync(context, afterFrame, token);
+                    if (decision.IconPoint is { } kiboIcon)
+                    {
+                        await context.Input.ClickAsync(clickFrame, kiboIcon, token);
+                        await context.Execution.DelayAsync(TimeSpan.FromMilliseconds(140), token);
+                        clickFrame = await ReadFreshMapFrameAsync(context, clickFrame, token);
+                    }
                     await context.Input.ClickAsync(clickFrame, confirmPoint, token);
                     await context.Execution.DelayAsync(TimeSpan.FromMilliseconds(260), token);
-                    context.Log("已在特殊奇波位置自动添加地图标记（抓完后在地图取消标记即可）");
+                    context.Log("已在特殊奇波位置自动创建奇波地图标记（抓完后在地图取消标记即可）");
                     return;
                 }
                 if (decision.Action == PinPanelAction.LimitReached)
