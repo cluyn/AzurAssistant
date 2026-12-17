@@ -21,12 +21,16 @@ public sealed class AuthService
     private static readonly TimeSpan RateLimitWindow = TimeSpan.FromMinutes(5);
     private const int MaxFailuresPerWindow = 8;
 
-    private readonly byte[] _salt;
-    private readonly byte[] _passwordHash;
-    private readonly byte[] _signingKey;
+    private readonly string _configPath;
+    private readonly object _configLock = new();
+    private DateTime _configLastWriteUtc;
+    private KiboWebConfig _config;
+    private byte[] _salt;
+    private byte[] _passwordHash;
+    private byte[] _signingKey;
     private readonly ConcurrentDictionary<string, List<DateTimeOffset>> _failures = new(StringComparer.Ordinal);
 
-    public KiboWebConfig Config { get; }
+    public KiboWebConfig Config { get { ReloadIfChanged(); return _config; } }
     public string? GeneratedInitialPassword { get; }
 
     public AuthService(string configPath, string? overridePassword = null)
@@ -68,10 +72,37 @@ public sealed class AuthService
                 ?? throw new InvalidDataException("无法解析 kibo-web-config.json。");
         }
 
-        Config = config;
+        _configPath = configPath;
+        _config = config;
+        _configLastWriteUtc = File.GetLastWriteTimeUtc(configPath);
         _salt = Convert.FromBase64String(config.PasswordSalt);
         _passwordHash = Convert.FromBase64String(config.PasswordHash);
         _signingKey = Convert.FromBase64String(config.SigningKey);
+    }
+
+    private void ReloadIfChanged()
+    {
+        try
+        {
+            var writeTime = File.GetLastWriteTimeUtc(_configPath);
+            if (writeTime == _configLastWriteUtc) return;
+            lock (_configLock)
+            {
+                writeTime = File.GetLastWriteTimeUtc(_configPath);
+                if (writeTime == _configLastWriteUtc) return;
+                var reloaded = JsonSerializer.Deserialize<KiboWebConfig>(File.ReadAllText(_configPath));
+                if (reloaded is null || string.IsNullOrWhiteSpace(reloaded.PasswordSalt)
+                    || string.IsNullOrWhiteSpace(reloaded.PasswordHash)
+                    || string.IsNullOrWhiteSpace(reloaded.SigningKey))
+                    return;
+                _config = reloaded;
+                _salt = Convert.FromBase64String(reloaded.PasswordSalt);
+                _passwordHash = Convert.FromBase64String(reloaded.PasswordHash);
+                _signingKey = Convert.FromBase64String(reloaded.SigningKey);
+                _configLastWriteUtc = writeTime;
+            }
+        }
+        catch { }
     }
 
     public static string GetDefaultConfigPath()
@@ -103,8 +134,11 @@ public sealed class AuthService
             return false;
         }
 
-        var hash = HashPassword(candidate, _salt);
-        var ok = CryptographicOperations.FixedTimeEquals(hash, _passwordHash);
+        ReloadIfChanged();
+        byte[] salt, expectedHash;
+        lock (_configLock) { salt = _salt; expectedHash = _passwordHash; }
+        var hash = HashPassword(candidate, salt);
+        var ok = CryptographicOperations.FixedTimeEquals(hash, expectedHash);
         if (ok)
         {
             _failures.TryRemove(clientIp, out _);
@@ -178,7 +212,10 @@ public sealed class AuthService
 
     private string ComputeSignature(string payload)
     {
-        var bytes = HMACSHA256.HashData(_signingKey, Encoding.UTF8.GetBytes(payload));
+        ReloadIfChanged();
+        byte[] key;
+        lock (_configLock) { key = _signingKey; }
+        var bytes = HMACSHA256.HashData(key, Encoding.UTF8.GetBytes(payload));
         return Convert.ToHexString(bytes).ToLowerInvariant();
     }
 

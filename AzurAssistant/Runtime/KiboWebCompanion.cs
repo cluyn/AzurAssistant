@@ -62,7 +62,10 @@ internal sealed class KiboWebCompanion : IDisposable
                     UseShellExecute = false,
                     CreateNoWindow = true,
                 };
-                psi.Environment["KIBO_WEB_CONFIG"] = Path.Combine(userDirectory, "kibo-web-config.json");
+                var defaultDataDir = Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                    "AzurAssistant");
+                psi.Environment["KIBO_WEB_CONFIG"] = Path.Combine(defaultDataDir, "kibo-web-config.json");
                 psi.Environment["KIBO_MARKER_ROOT"] = Path.Combine(logDir, "特殊标记");
                 serverProc = Process.Start(psi);
                 if (serverProc is not null && jobHandle != 0)

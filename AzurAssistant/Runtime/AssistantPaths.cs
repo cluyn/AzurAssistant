@@ -17,7 +17,13 @@ internal sealed record AssistantPaths(string ProgramDirectory, string UserDirect
     internal static AssistantPaths Resolve(string program, string localAppData)
     {
         program = Path.TrimEndingDirectorySeparator(Path.GetFullPath(program));
-        if (File.Exists(Path.Combine(program, "payload-files.txt")))
+        var programsRoot = Path.IsPathFullyQualified(localAppData)
+            ? Path.TrimEndingDirectorySeparator(Path.Combine(Path.GetFullPath(localAppData), "Programs"))
+            : null;
+        var isPerUserInstalledProgram = programsRoot is not null
+            && string.Equals(Path.GetDirectoryName(program), programsRoot, StringComparison.OrdinalIgnoreCase)
+            && Path.GetFileName(program).StartsWith("AzurAssistant", StringComparison.OrdinalIgnoreCase);
+        if (File.Exists(Path.Combine(program, "payload-files.txt")) || isPerUserInstalledProgram)
         {
             if (!Path.IsPathFullyQualified(localAppData)) throw new IOException("无法确定当前用户的本地应用数据目录。");
             var data = Path.Combine(Path.GetFullPath(localAppData), "AzurAssistant");
