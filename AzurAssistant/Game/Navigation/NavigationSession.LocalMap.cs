@@ -84,7 +84,7 @@ public sealed partial class NavigationSession
     /// <summary>Reads the player's marker on the local map, without selecting a destination or moving the character.</summary>
     public Task<LocalMapAnchor> RelocateOnLocalMapAsync(MapPosition origin, FrameSnapshot referenceFrame,
         double maximumDistance, CancellationToken token, Action<FrameSnapshot>? onMapShown = null,
-        TimeSpan mapShownSettle = default)
+        TimeSpan mapShownSettle = default, Func<NavigationObservation, CancellationToken, Task>? onMapAnchorReady = null)
         => ReadLocalAnchorAsync(origin, referenceFrame, maximumDistance, false, token, onMapShown: onMapShown,
             mapShownSettle: mapShownSettle);
 

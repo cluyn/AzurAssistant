@@ -12,7 +12,9 @@ public sealed class RouteTask(INavigationRecognizer recognizer, RouteDefinition 
     internal static readonly TimeSpan SpecialKiboMapSettle = TimeSpan.FromMilliseconds(300);
     internal FlightTurnCalibration? FlightCalibration { get; init; }
     internal bool ScreenshotOnSpecialKibo { get; init; } = true;
+    internal bool AutoPinOnSpecialKibo { get; init; }
     internal bool StopOnSpecialKibo { get; init; }
+    internal bool SkipStuckWaypoint { get; init; } = true;
     internal RouteTraceRecording? Trace { get; init; }
     internal int TracePointOffset { get; init; }
     public string Id => "route-run";

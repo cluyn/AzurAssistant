@@ -181,8 +181,13 @@ internal sealed class RouteMarkers(bool eggs, bool kibo, string? logDirectory,
         }
     }
 
+    internal Task TryAutoPinOnMapAsync(TaskContext context, NavigationSession session,
+        INavigationRecognizer recognizer, NavigationObservation mapAnchor, CancellationToken token)
+        => Task.CompletedTask;
+
     internal async Task CapturePendingMapAsync(TaskContext context, NavigationSession session,
-        INavigationRecognizer recognizer, string mapId, IReadOnlyList<Pending> saved, CancellationToken token)
+        INavigationRecognizer recognizer, string mapId, IReadOnlyList<Pending> saved, CancellationToken token,
+        bool autoPinOnMap = false)
     {
         if (saved.Count == 0) return;
         token.ThrowIfCancellationRequested();

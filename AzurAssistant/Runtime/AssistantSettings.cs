@@ -161,7 +161,9 @@ public sealed record AssistantSettings : DailyTaskSettings
     public bool AutoTeleport { get; init; }
     public bool HideUid { get; init; }
     public bool ScreenshotOnSpecialKibo { get; init; } = true;
+    public bool AutoPinOnSpecialKibo { get; init; } = true;
     public bool StopOnSpecialKibo { get; init; }
+    public bool SkipStuckWaypoint { get; init; } = true;
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public ImmutableHashSet<string>? RouteTraceFiles { get; init; }
     public DailyRouteList RouteQueue { get; init; } = new([]);

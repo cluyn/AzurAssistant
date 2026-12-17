@@ -57,7 +57,8 @@ public sealed record NavigationObservation(FrameSnapshot Frame, NavigationPage P
     MapImageMatch? Registration = null, ClientPoint? TeleportIcon = null, ClientPoint? TeleportButton = null,
     ClientPoint? OverlapChoice = null, string? SelectedName = null, double? FacingDegrees = null, string Diagnostic = "",
     string? DisplayedMapId = null, ClientPoint? WorldMapButton = null, ClientPoint? WorldRegion = null, bool HasPendingPosition = false, bool IsAnchorRelative = false,
-    ClientPoint? FilterButton = null, MapFilterSelection FilterSelection = MapFilterSelection.Unknown, bool IsInHome = false);
+    ClientPoint? FilterButton = null, MapFilterSelection FilterSelection = MapFilterSelection.Unknown, bool IsInHome = false,
+    ClientPoint? PlayerMarker = null);
 public interface INavigationRecognizer
 {
     NavigationLayout Layout { get; }
@@ -76,6 +77,8 @@ public interface INavigationRecognizer
     Task<NavigationObservation> ObserveFlightHudAsync(FrameSnapshot frame, CancellationToken token) => ObserveWorldPageAsync(frame, token);
     Task<NavigationObservation> ObserveMinimapAsync(FrameSnapshot frame, CancellationToken token) => ObserveAsync(frame, token);
     Task<MovementMode> ReadMovementModeAsync(FrameSnapshot frame, CancellationToken token) => Task.FromResult(MovementMode.Unknown);
+    Task<IReadOnlyList<TextRegion>> ReadMapTextAsync(FrameSnapshot frame, PixelRegion? region, CancellationToken token)
+        => Task.FromResult<IReadOnlyList<TextRegion>>([]);
     /// <summary>Wait for the teleport landing; null keeps 60 s.</summary>
     TimeSpan? TeleportArrivalTimeout => null;
     /// <summary>Wait for the first known page when a teleport starts; null keeps 12 s.</summary>
