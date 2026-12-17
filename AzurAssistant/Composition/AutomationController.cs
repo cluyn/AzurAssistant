@@ -159,6 +159,7 @@ public sealed class AutomationController(
         var started = Start(() => createDaily(snapshot), new TaskRunOptions(timeout,
             RequiresGameInput: requiresGameInput, ResponseTiming: response, RecoverForeground: requiresGameInput,
             RandomInteractionDelay: snapshot.RandomInteractionDelay,
+            SmoothHumanizedMode: snapshot.SmoothHumanizedMode,
             MinimumClickInterval: response.Scale(DailyUiTiming.MinimumClickInterval),
             PrepareWithExecutionAsync: snapshot.LaunchGame ? (execution, input, token) => launchGame is not null
                 ? launchGame(snapshot.GameExecutablePath, log.Write, token)
@@ -184,7 +185,8 @@ public sealed class AutomationController(
         { log.Write("请先在实时辅助页面选择功能。"); return false; }
         var response = ResponseTiming.FromLowPerformanceMode(snapshot.LowPerformanceMode);
         if (!Start(() => createRealtime(snapshot), new TaskRunOptions(null, ResponseTiming: response,
-            CaptureInterval: snapshot.HasRealtimeActions ? response.Scale(RealtimeTiming.ForMode(!snapshot.LowPerformanceMode).PollInterval) : null))) return false;
+            CaptureInterval: snapshot.HasRealtimeActions ? response.Scale(RealtimeTiming.ForMode(!snapshot.LowPerformanceMode).PollInterval) : null,
+            SmoothHumanizedMode: snapshot.SmoothHumanizedMode))) return false;
         _realtimeRun = runner.Completion;
         _realtimeSelection = snapshot;
         return true;
@@ -218,7 +220,8 @@ public sealed class AutomationController(
             return Start(() => createNavigation(request, status => Volatile.Write(ref _navigationStatus, status)),
                 new TaskRunOptions(request.Mode == NavigationTestMode.Observe ? null
                     : TimeSpan.FromMinutes(request.Mode == NavigationTestMode.Teleport ? 5 : 20), RecoverForeground: true,
-                    ResponseTiming: ResponseTiming.FromLowPerformanceMode(Settings.LowPerformanceMode)));
+                    ResponseTiming: ResponseTiming.FromLowPerformanceMode(Settings.LowPerformanceMode),
+                    SmoothHumanizedMode: Settings.SmoothHumanizedMode));
         }
     }
 
@@ -242,7 +245,8 @@ public sealed class AutomationController(
             var trace = saveTrace && createTrackedRoute is not null ? new RouteTraceRecording([route], 1) : null;
             var started = Start(() => BuildRoute(route, trace),
                 new TaskRunOptions(TimeSpan.FromMinutes(Math.Min(180, RouteBudgetMinutes(route) + 1)) + (resumeBudget ?? TimeSpan.Zero), RecoverForeground: true,
-                    ResponseTiming: ResponseTiming.FromLowPerformanceMode(Settings.LowPerformanceMode)));
+                    ResponseTiming: ResponseTiming.FromLowPerformanceMode(Settings.LowPerformanceMode),
+                    SmoothHumanizedMode: Settings.SmoothHumanizedMode));
             if (started && trace is not null) StartTraceExport(trace);
             return started;
         }
@@ -306,7 +310,8 @@ public sealed class AutomationController(
             return Start(() => task,
                 new TaskRunOptions(TimeSpan.FromMinutes(budgetMinutes) + (resumeBudget ?? TimeSpan.Zero),
                     RecoverForeground: true,
-                    ResponseTiming: ResponseTiming.FromLowPerformanceMode(Settings.LowPerformanceMode)));
+                    ResponseTiming: ResponseTiming.FromLowPerformanceMode(Settings.LowPerformanceMode),
+                    SmoothHumanizedMode: snapshot.SmoothHumanizedMode));
         }
     }
 
@@ -323,7 +328,8 @@ public sealed class AutomationController(
             return Start(() => task,
                 new TaskRunOptions(TimeSpan.FromMinutes(30),
                     RecoverForeground: true,
-                    ResponseTiming: ResponseTiming.FromLowPerformanceMode(Settings.LowPerformanceMode)));
+                    ResponseTiming: ResponseTiming.FromLowPerformanceMode(Settings.LowPerformanceMode),
+                    SmoothHumanizedMode: Settings.SmoothHumanizedMode));
         }
     }
 
@@ -336,7 +342,8 @@ public sealed class AutomationController(
                 ? new RouteTraceRecording(routes, rounds, saveTrace ? null : traceRoutes) : null;
             var started = Start(() => new RouteQueueTask(routes.Select((route, index) =>
                 BuildRoute(route, trace?.IncludesRoute(index + 1) == true ? trace : null)).ToArray(), rounds, trace),
-                new TaskRunOptions(null, RecoverForeground: true, ResponseTiming: ResponseTiming.FromLowPerformanceMode(Settings.LowPerformanceMode)));
+                new TaskRunOptions(null, RecoverForeground: true, ResponseTiming: ResponseTiming.FromLowPerformanceMode(Settings.LowPerformanceMode),
+                    SmoothHumanizedMode: Settings.SmoothHumanizedMode));
             if (started && trace is not null) StartTraceExport(trace);
             return started;
         }
@@ -401,7 +408,8 @@ public sealed class AutomationController(
             Volatile.Write(ref _navigationStatus, new(null, DateTimeOffset.Now, "正在定位"));
             var recording = createRouteRecording(status => Volatile.Write(ref _navigationStatus, status));
             if (!Start(() => recording, new TaskRunOptions(null, RecoverForeground: true,
-                ResponseTiming: ResponseTiming.FromLowPerformanceMode(Settings.LowPerformanceMode)))) return false;
+                ResponseTiming: ResponseTiming.FromLowPerformanceMode(Settings.LowPerformanceMode),
+                SmoothHumanizedMode: Settings.SmoothHumanizedMode))) return false;
             _recorder = recording;
             _recordingCompletion = runner.Completion;
             return true;

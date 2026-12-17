@@ -27,6 +27,7 @@ public sealed class WindowsGraphicsFrameSource : IFrameSource
     private TimeSpan? _lastReturnedTimestamp;
     private bool _loggedDuplicateRecovery;
     private bool _recreate;
+    private byte[]? _copyBuffer;
     private static int _borderPermissionVersion;
     private int _borderVersion;
     internal static bool SupportsBorderlessCapture { get; } =
@@ -92,7 +93,7 @@ public sealed class WindowsGraphicsFrameSource : IFrameSource
                 }
                 stage = "等待帧池新帧";
                 using var frame = TakeLatestFrame();
-                if (frame is null) { await Task.Delay(15, timeout.Token); continue; }
+                if (frame is null) { await Task.Delay(5, timeout.Token); continue; }
                 received++;
                 var content = frame.ContentSize;
                 if (content.Width <= 0 || content.Height <= 0) continue;
@@ -123,11 +124,23 @@ public sealed class WindowsGraphicsFrameSource : IFrameSource
                     geometryChanges++;
                     continue; // Window geometry and captured surface have not converged yet.
                 }
-                var full = new byte[checked(software.PixelWidth * software.PixelHeight * 4)];
-                software.CopyToBuffer(full.AsBuffer());
-                var pixels = new byte[checked(before.Width * before.Height * 4)];
-                for (var row = 0; row < before.Height; row++)
-                    Buffer.BlockCopy(full, ((row + y) * software.PixelWidth + x) * 4, pixels, row * before.Width * 4, before.Width * 4);
+                byte[] pixels;
+                if (x == 0 && y == 0 && before.Width == software.PixelWidth && before.Height == software.PixelHeight)
+                {
+                    pixels = new byte[checked(before.Width * before.Height * 4)];
+                    software.CopyToBuffer(pixels.AsBuffer());
+                }
+                else
+                {
+                    var fullLength = checked(software.PixelWidth * software.PixelHeight * 4);
+                    if (_copyBuffer is null || _copyBuffer.Length != fullLength) _copyBuffer = new byte[fullLength];
+                    software.CopyToBuffer(_copyBuffer.AsBuffer());
+                    pixels = new byte[checked(before.Width * before.Height * 4)];
+                    var rowBytes = checked(before.Width * 4);
+                    var srcStride = checked(software.PixelWidth * 4);
+                    for (var row = 0; row < before.Height; row++)
+                        Buffer.BlockCopy(_copyBuffer, (row + y) * srcStride + x * 4, pixels, row * rowBytes, rowBytes);
+                }
                 if (SystemNow - timestamp > TimeSpan.FromSeconds(1)) { stale++; continue; }
                 if (_geometry != before) { _viewportVersion++; _geometry = before; }
                 var snapshot = new FrameSnapshot(++_sequence, timestamp, DateTimeOffset.Now - (SystemNow - timestamp), before.Width, before.Height,
@@ -180,6 +193,7 @@ public sealed class WindowsGraphicsFrameSource : IFrameSource
         finally
         {
             _session = null;
+            _copyBuffer = null;
             try { _pool?.Dispose(); }
             finally { _pool = null; _device?.Dispose(); _device = null; }
         }

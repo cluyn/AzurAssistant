@@ -90,11 +90,12 @@ public sealed partial class NavigationSession(TaskContext context, INavigationRe
                 var frame = requestFreshFrame
                     ? await context.Frames.ReadForInputCheckAsync(capturedAfter is { } boundary && boundary < _after ? _after : capturedAfter ?? Now, deadline.Token)
                     : await context.Frames.ReadAfterAsync(_after, deadline.Token);
+                var retryDelay = TimeSpan.FromMilliseconds(context.SmoothHumanizedMode ? 12 : 30);
                 if (frame is null)
-                { previous = null; await context.Execution.DelayAsync(TimeSpan.FromMilliseconds(30), deadline.Token); continue; }
+                { previous = null; await context.Execution.DelayAsync(retryDelay, deadline.Token); continue; }
                 CheckMovementGeneration();
                 if (!AcceptFrame(frame))
-                { previous = null; await context.Execution.DelayAsync(TimeSpan.FromMilliseconds(30), deadline.Token); continue; }
+                { previous = null; await context.Execution.DelayAsync(retryDelay, deadline.Token); continue; }
                 ObserveFrame?.Invoke(frame);
                 var observation = observe is not null ? await observe(frame, deadline.Token)
                     : minimapOnly ? await recognizer.ObserveMinimapAsync(frame, deadline.Token)
@@ -185,6 +186,8 @@ public sealed partial class NavigationSession(TaskContext context, INavigationRe
     public async Task<NavigationObservation> LocateMinimapAsync(string step, CancellationToken token, double stableMilliseconds = 0,
         bool observationOnly = false, bool requestFreshFrame = false)
     {
+        if (context.SmoothHumanizedMode && stableMilliseconds > 160)
+            stableMilliseconds = 160;
         var sawUsableFrame = false;
         try
         {
@@ -264,7 +267,9 @@ public sealed partial class NavigationSession(TaskContext context, INavigationRe
         sawUsableFrame = false;
         try
         {
-            return await WaitAsync(Nearby, "松开W后原地核对同图邻近坐标", token, 5, 350,
+            return await WaitAsync(Nearby, "松开W后原地核对同图邻近坐标", token,
+                context.SmoothHumanizedMode ? 2.2 : 5,
+                context.SmoothHumanizedMode ? 160 : 350,
                 NavigationStability.Position, minimapOnly: true, observationOnly: true, acceptImmediately: Recovered);
         }
         catch (NavigationWaitTimeoutException ex) when (sawUsableFrame) { throw new MinimapUnavailableException(ex.Message); }

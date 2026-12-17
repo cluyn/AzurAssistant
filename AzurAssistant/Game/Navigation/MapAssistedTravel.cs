@@ -69,15 +69,25 @@ internal sealed class MapAssistedTravel(TaskContext context, NavigationSession s
                     turn = turnGain is { } gain
                         ? CameraSteering.MouseDelta(error, gain)
                         : Math.Sign(error) * (session.Flying ? (calibrationMisses == 0 ? 160 : 256) : (calibrationMisses == 0 ? 64 : 112));
-                    var sent = 0;
-                    while (sent != turn)
+                    if (context.SmoothHumanizedMode)
                     {
-                        var packet = Math.Clamp(turn - sent, -192, 192);
-                        await context.Input.MovePointerRelativeAsync(world.Frame, packet, 0, token);
-                        sent += packet;
-                        await context.Execution.DelayAsync(TimeSpan.FromMilliseconds(sent == turn ? 150 : 40), token);
+                        await context.Input.MovePointerRelativeSmoothAsync(world.Frame, turn, 0, TimeSpan.Zero, token);
+                        await context.Execution.DelayAsync(TimeSpan.FromMilliseconds(55), token);
                         world = await session.WorldForInputAsync(anchor.World.Frame, token);
                         if (context.Execution.Generation != anchor.Generation) throw new ObservationInvalidatedException();
+                    }
+                    else
+                    {
+                        var sent = 0;
+                        while (sent != turn)
+                        {
+                            var packet = Math.Clamp(turn - sent, -192, 192);
+                            await context.Input.MovePointerRelativeAsync(world.Frame, packet, 0, token);
+                            sent += packet;
+                            await context.Execution.DelayAsync(TimeSpan.FromMilliseconds(sent == turn ? 150 : 40), token);
+                            world = await session.WorldForInputAsync(anchor.World.Frame, token);
+                            if (context.Execution.Generation != anchor.Generation) throw new ObservationInvalidatedException();
+                        }
                     }
                     // The character may still face its old direction until the short forward input.
                     if (world.FacingDegrees is not { } now || !CameraSteering.ConsistentDuringTurn(hud, now, turnGain * turn))
@@ -104,7 +114,7 @@ internal sealed class MapAssistedTravel(TaskContext context, NavigationSession s
                 }
                 else if (session.Flying && turn == 0)
                 {
-                    var budget = FlightSegmentBudget(distance, flightSpeed);
+                    var budget = FlightSegmentBudget(distance, flightSpeed, context.SmoothHumanizedMode);
                     // The independent map check includes room for inertial drift after W is released.
                     reachable = 90;
                     var segment = await FlyStraightAsync(anchor, world, target, bearing, budget, token);
@@ -228,12 +238,15 @@ internal sealed class MapAssistedTravel(TaskContext context, NavigationSession s
         }
     }
 
-    internal static TimeSpan FlightSegmentBudget(double distance, double? measuredSpeed)
+    internal static TimeSpan FlightSegmentBudget(double distance, double? measuredSpeed, bool smooth = false)
     {
         // Start with a short speed measurement if this mount has no recent travel samples.
-        var speed = measuredSpeed is >= 4 and <= 180 ? measuredSpeed.Value : 180;
-        var advance = Math.Clamp(distance - NavigationSession.FlightArrivalRadius * .75, 0, 56);
-        return TimeSpan.FromSeconds(Math.Min(measuredSpeed is >= 4 and <= 180 ? 2 : .30, advance / speed));
+        var hasSpeed = measuredSpeed is >= 4 and <= 180;
+        var speed = hasSpeed ? measuredSpeed!.Value : 180;
+        var maxAdvance = smooth && hasSpeed ? 110 : 56;
+        var maxSeconds = hasSpeed ? (smooth ? 3.2 : 2) : .30;
+        var advance = Math.Clamp(distance - NavigationSession.FlightArrivalRadius * .75, 0, maxAdvance);
+        return TimeSpan.FromSeconds(Math.Min(maxSeconds, advance / speed));
     }
 
     private async Task<(NavigationObservation? Tracking, double HeldSeconds)> FlyStraightAsync(
@@ -258,7 +271,7 @@ internal sealed class MapAssistedTravel(TaskContext context, NavigationSession s
                 if (context.Execution.Generation != anchor.Generation || !anchor.World.Frame.SameViewport(hud.Frame))
                     throw new ObservationInvalidatedException();
                 if (hud.Page != NavigationPage.World || hud.FacingDegrees is { } facing
-                    && Math.Abs(CameraSteering.Difference(bearing, facing - 90)) > 14)
+                    && Math.Abs(CameraSteering.Difference(bearing, facing - 90)) > (context.SmoothHumanizedMode ? 18 : 14))
                 {
                     tracking = null;
                     break;
@@ -276,7 +289,8 @@ internal sealed class MapAssistedTravel(TaskContext context, NavigationSession s
                     {
                         var displacement = point.DistanceTo(anchor.Position);
                         var elapsed = (sample.Frame.SystemTimestamp - world.Frame.SystemTimestamp).TotalSeconds;
-                        if (displacement <= Math.Min(90, 8 + 180 * elapsed) && (displacement <= 8
+                        var maxDisplacement = context.SmoothHumanizedMode ? 140 : 90;
+                        if (displacement <= Math.Min(maxDisplacement, 8 + 180 * elapsed) && (displacement <= 8
                             || Math.Abs(CameraSteering.Difference(CameraSteering.Bearing(anchor.Position, point), bearing)) <= 30))
                         {
                             tracking = sample;

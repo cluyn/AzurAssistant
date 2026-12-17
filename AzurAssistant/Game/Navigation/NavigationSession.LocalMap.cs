@@ -29,7 +29,7 @@ public sealed partial class NavigationSession
                     throw new NavigationException("新小地图位置与大图角色位置不符，停止移动。");
                 // An anchor-relative reading can verify the current location but cannot reacquire independent tracking.
                 return !o.IsAnchorRelative && Fresh(o.Frame);
-            }, "大图定位后复核附近的小地图", token, 3, 350, NavigationStability.Position,
+            }, "大图定位后复核附近的小地图", token, context.SmoothHumanizedMode ? 2.2 : 3, context.SmoothHumanizedMode ? 160 : 350, NavigationStability.Position,
                 minimapOnly: true, observationOnly: true);
         }
         catch (NavigationWaitTimeoutException ex) when (sawUsableFrame) { throw new MinimapUnavailableException(ex.Message); }
@@ -149,6 +149,12 @@ public sealed partial class NavigationSession
                 || origin.X >= map.Width || origin.Y >= map.Height))
             throw new NavigationException("地区地图重定位缺少有效的近期位置或可达范围。");
 
+        var smooth = context.SmoothHumanizedMode;
+        var arrowStableMs = smooth ? 220 : 450;
+        var pageStableMs = smooth ? 160 : 350;
+        var closeStableMs = smooth ? 150 : 300;
+        var filterStableMs = smooth ? 150 : 200;
+        var actionStableMs = smooth ? 160 : 300;
         context.Input.ReleaseAll();
         _after = Now;
         using var budget = context.Execution.CreateDeadline(token);
@@ -202,7 +208,7 @@ public sealed partial class NavigationSession
             else if (headingStart?.FacingDegrees is not { } before || !Same(headingStart, o, NavigationStability.MapPlayer)
                 || Math.Abs(CameraSteering.Difference(facing, before)) > 6)
                 headingStart = o;
-            else if (o.Frame.SystemTimestamp - headingStart.Frame.SystemTimestamp >= TimeSpan.FromMilliseconds(450))
+            else if (o.Frame.SystemTimestamp - headingStart.Frame.SystemTimestamp >= TimeSpan.FromMilliseconds(arrowStableMs))
                 stableHeading = facing;
             return true;
         }
@@ -263,7 +269,7 @@ public sealed partial class NavigationSession
                 CheckMapEpoch(referenceFrame, generation, o.Frame);
                 return o.Page == NavigationPage.MapFilter && o.FilterSelection != MapFilterSelection.Unknown;
             }
-            var fresh = await WaitAsync(Player, "重新确认角色箭头及地图筛选入口", ct, 3, 450,
+            var fresh = await WaitAsync(Player, "重新确认角色箭头及地图筛选入口", ct, 3, arrowStableMs,
                 NavigationStability.MapPlayer, requestFreshFrame: true, observe: recognizer.ObserveMapAnchorAsync,
                 acceptImmediately: o => CanOpen(o) && (o.Position is null || !SameViewport(source, o)));
             if (fresh.Position is not null || !SameViewport(source, fresh)) return;
@@ -273,23 +279,23 @@ public sealed partial class NavigationSession
                 if (o.Position is not null || !SameViewport(source, o)) return;
                 await context.Input.ClickAsync(o.Frame, o.FilterButton!.Value, t);
                 opened = true;
-            }, "打开地图筛选", ct, observeForInput: recognizer.ObserveMapAnchorAsync);
+            }, "打开地图筛选", ct, stableMilliseconds: actionStableMs, observeForInput: recognizer.ObserveMapAnchorAsync);
             if (!opened) return;
             context.Log("地区地图上的角色箭头持续无法辨认，打开筛选以隐藏标记");
-            var panel = await WaitAsync(Panel, "确认筛选面板与全选状态", ct, 4, 200,
+            var panel = await WaitAsync(Panel, "确认筛选面板与全选状态", ct, 4, filterStableMs,
                 NavigationStability.Page, observe: recognizer.ObserveMapAnchorAsync);
             bool Cleared(NavigationObservation o) => Panel(o) && o.FilterSelection == MapFilterSelection.Cleared;
             if (!Cleared(panel))
             {
                 await ActAsync(panel, Panel, (o, t) => Cleared(o) ? Task.CompletedTask
                     : context.Input.ClickAsync(o.Frame, o.FilterButton!.Value, t),
-                    "取消全部地图标记", ct, observeForInput: recognizer.ObserveMapAnchorAsync);
-                panel = await WaitAsync(Cleared, "确认已取消全部标记", ct, 4, 200,
+                    "取消全部地图标记", ct, stableMilliseconds: actionStableMs, observeForInput: recognizer.ObserveMapAnchorAsync);
+                panel = await WaitAsync(Cleared, "确认已取消全部标记", ct, 4, filterStableMs,
                     NavigationStability.Page, observe: recognizer.ObserveMapAnchorAsync);
             }
             // Clicking outside the drawer closes only the filter; the current map and zoom are retained.
             await ActAsync(panel, Cleared, (o, t) => context.Input.ClickAsync(o.Frame, new ClientPoint(550, 480), t),
-                "点击左侧空白处收起筛选", ct, observeForInput: recognizer.ObserveMapAnchorAsync);
+                "点击左侧空白处收起筛选", ct, stableMilliseconds: actionStableMs, observeForInput: recognizer.ObserveMapAnchorAsync);
             context.Log("已收起筛选，重新读取角色位置");
         }
         try
@@ -299,7 +305,7 @@ public sealed partial class NavigationSession
             {
                 // Previously dispatched M/Escape may have taken effect. Bind a fresh observation before any further input.
                 var currentPage = await WaitAsync(o => o.Page is NavigationPage.World or NavigationPage.LocalMap or NavigationPage.TeleportDetail or NavigationPage.MapFilter,
-                    "重新确认大世界或已打开的地区地图", ct, 4, 350, NavigationStability.Page,
+                    "重新确认大世界或已打开的地区地图", ct, 4, pageStableMs, NavigationStability.Page,
                     observationOnly: true, observe: recognizer.ObserveMapAnchorAsync);
                 if (!referenceFrame.SameViewport(currentPage.Frame))
                     throw new InputUnavailableException("重新定位时窗口或视口已变化。");
@@ -309,18 +315,18 @@ public sealed partial class NavigationSession
                     {
                         CheckMapEpoch(referenceFrame, generation, o.Frame);
                         return context.Input.ClickAsync(o.Frame, new ClientPoint(550, 480), t);
-                    }, "恢复时收起地图筛选", ct, NavigationStability.Page, observeForInput: recognizer.ObserveMapAnchorAsync);
+                    }, "恢复时收起地图筛选", ct, NavigationStability.Page, stableMilliseconds: actionStableMs, observeForInput: recognizer.ObserveMapAnchorAsync);
                 mapAlreadyOpen = currentPage.Page != NavigationPage.World;
             }
             if (!mapAlreadyOpen)
             {
-                var world = await WaitAsync(World, "松开移动键后确认大世界", ct, 4, 350, NavigationStability.Page,
+                var world = await WaitAsync(World, "松开移动键后确认大世界", ct, 4, pageStableMs, NavigationStability.Page,
                     observationOnly: true, observe: recognizer.ObserveMapAnchorAsync);
                 await ActAsync(world, World, (o, t) => Press(o, GameKey.Map, t), "打开地区地图重新定位", ct,
-                    NavigationStability.Page, observeForInput: recognizer.ObserveWorldPageAsync);
+                    NavigationStability.Page, stableMilliseconds: actionStableMs, observeForInput: recognizer.ObserveWorldPageAsync);
             }
             context.Log("已松开移动键，等待地区地图地形与角色箭头同时稳定");
-            var anchor = await WaitAsync(AnchorReady, "确认同图地形与唯一角色箭头", ct, 7, requireHeading ? 0 : 450,
+            var anchor = await WaitAsync(AnchorReady, "确认同图地形与唯一角色箭头", ct, 7, requireHeading ? 0 : arrowStableMs,
                 NavigationStability.MapPlayer, observationOnly: true, observe: recognizer.ObserveMapAnchorAsync,
                 acceptImmediately: o =>
                 {
@@ -336,7 +342,7 @@ public sealed partial class NavigationSession
                 stableHeading = null;
                 lastArrow = null;
                 gapAfterArrow = false;
-                anchor = await WaitAsync(AnchorReady, "筛选后确认同图地形与唯一角色箭头", ct, 7, requireHeading ? 0 : 450,
+                anchor = await WaitAsync(AnchorReady, "筛选后确认同图地形与唯一角色箭头", ct, 7, requireHeading ? 0 : arrowStableMs,
                     NavigationStability.MapPlayer, observationOnly: true, observe: recognizer.ObserveMapAnchorAsync,
                     acceptImmediately: ConfirmedAcrossGap);
             }
@@ -348,9 +354,9 @@ public sealed partial class NavigationSession
                 var page = current.Page;
                 bool Source(NavigationObservation o) => o.Page == page && Registered(o) && SameViewport(current, o);
                 await ActAsync(current, Source, (o, t) => Press(o, GameKey.Escape, t), "退出已定位的地区地图", ct,
-                    NavigationStability.Registration, observeForInput: recognizer.ObserveTeleportAsync);
+                    NavigationStability.Registration, stableMilliseconds: actionStableMs, observeForInput: recognizer.ObserveTeleportAsync);
                 current = await WaitAsync(o => World(o) || page == NavigationPage.TeleportDetail && o.Page == NavigationPage.LocalMap && Registered(o),
-                    "确认关闭地图后的页面", ct, 4, 300, NavigationStability.Page, observationOnly: true,
+                    "确认关闭地图后的页面", ct, 4, closeStableMs, NavigationStability.Page, observationOnly: true,
                     observe: page == NavigationPage.LocalMap ? recognizer.ObserveWorldPageAsync : recognizer.ObserveMapAnchorAsync);
                 if (current.Page == NavigationPage.World)
                 {

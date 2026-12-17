@@ -22,7 +22,7 @@ public static class Bootstrapper
     {
         var dataDirectory = settingsPath is null ? DataRoot() : Path.GetDirectoryName(Path.GetFullPath(settingsPath))!;
         var log = startupLog ?? new DailyLogStore(Path.Combine(dataDirectory, "logs"));
-        log.Write("蔚蓝助手 v1.0.6 已就绪");
+        log.Write("蔚蓝助手 · 定制版 v1.0.6-custom 已就绪");
         var settings = new SettingsStore(settingsPath ?? Path.Combine(dataDirectory, "settings.json"),
             preferences => PickupAllowlistCatalog.Default.Normalize(preferences));
         // The game mode is fixed at start-up; the local client path is unchanged.
@@ -161,17 +161,23 @@ public static class Bootstrapper
             var source = JsonSerializer.Deserialize<UpdateSource>(File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "update-source.json")))!;
             var release = JsonSerializer.Deserialize<AssistantRelease>(File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "release.json")))!;
             source.Validate(); release.Validate();
-            var http = new HttpClient { Timeout = Timeout.InfiniteTimeSpan };
-            var client = new GitHubReleaseClient(source);
-            var mirrorApi = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false }) { Timeout = Timeout.InfiniteTimeSpan };
-            var mirror = new MirrorChyanReleaseClient(mirrorApi, http);
-            window.Closed += (_, _) => mirrorApi.Dispose();
-            var updates = new AssistantUpdate(source, release, client.CheckAsync, Path.Combine(dataDirectory, "update-state.json"), log.Write);
-            var packages = new UpdatePackageStore(settingsPath is null ? null : Path.Combine(dataDirectory, "update-packages"),
-                installDirectory: AppContext.BaseDirectory);
-            window.AttachUpdates(updates, client, packages, release, http, source.IsConfigured
-                ? $"GitHub · 当前构建 {release.BuildNumber}" : "GitHub 更新仓库尚未配置",
-                mirror: mirror);
+            if (!source.IsConfigured)
+            {
+                window.ViewModel.SetUpdateStatus(false, $"定制版（{release.ReleaseId}）已停用上游在线更新，防止覆盖本地构建。");
+            }
+            else
+            {
+                var http = new HttpClient { Timeout = Timeout.InfiniteTimeSpan };
+                var client = new GitHubReleaseClient(source);
+                var mirrorApi = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false }) { Timeout = Timeout.InfiniteTimeSpan };
+                var mirror = new MirrorChyanReleaseClient(mirrorApi, http);
+                window.Closed += (_, _) => mirrorApi.Dispose();
+                var updates = new AssistantUpdate(source, release, client.CheckAsync, Path.Combine(dataDirectory, "update-state.json"), log.Write);
+                var packages = new UpdatePackageStore(settingsPath is null ? null : Path.Combine(dataDirectory, "update-packages"),
+                    installDirectory: AppContext.BaseDirectory);
+                window.AttachUpdates(updates, client, packages, release, http, $"GitHub · 当前构建 {release.BuildNumber}",
+                    mirror: mirror);
+            }
         }
         catch (Exception ex) when (ex is IOException or JsonException or UnauthorizedAccessException or InvalidDataException or NullReferenceException)
         { log.Write($"更新配置读取失败：{ex.Message}"); window.ViewModel.SetUpdateStatus(false, "更新配置读取失败，请重新安装完整包。"); }

@@ -130,10 +130,17 @@ public sealed class InputCoordinator(IGameInput backend, Action<ResponseTiming>?
             => ActAsync(frame, () => backend.TapSlotKeyAsync(frame, slot, token), token, newInteraction: false);
         public Task HoldKeyAsync(FrameSnapshot frame, GameKey key, TimeSpan duration, CancellationToken token)
             => ActAsync(frame, () => backend.HoldKeyAsync(frame, key, duration, token), token);
+        public void SetSmoothHumanizedMode(bool enabled)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            backend.SetSmoothHumanizedMode(enabled);
+        }
         public Task ScrollAsync(FrameSnapshot frame, int notches, CancellationToken token)
             => ActAsync(frame, () => backend.ScrollAsync(frame, notches, token), token);
         public Task MovePointerRelativeAsync(FrameSnapshot frame, int horizontal, int vertical, CancellationToken token)
-            => ActAsync(frame, () => backend.MovePointerRelativeAsync(frame, horizontal, vertical, token), token);
+            => ActAsync(frame, () => backend.MovePointerRelativeAsync(frame, horizontal, vertical, token), token, newInteraction: false);
+        public Task MovePointerRelativeSmoothAsync(FrameSnapshot frame, int horizontal, int vertical, TimeSpan duration, CancellationToken token)
+            => ActAsync(frame, () => backend.MovePointerRelativeSmoothAsync(frame, horizontal, vertical, duration, token), token, newInteraction: false);
         public async Task<IContinuousKeyHold> BeginKeyHoldAsync(FrameSnapshot frame, GameKey key, CancellationToken token)
         {
             var generation = _execution.Generation;

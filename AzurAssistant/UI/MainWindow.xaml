@@ -2,7 +2,7 @@
  xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
  xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
  xmlns:ui="clr-namespace:AzurAssistant.UI"
- Title="AzurAssistant" Icon="/AzurAssistant;component/assets/branding/app.ico" Width="1180" Height="820" MinWidth="980" MinHeight="780"
+ Title="蔚蓝助手 · 定制版" Icon="/AzurAssistant;component/assets/branding/app.ico" Width="1180" Height="820" MinWidth="980" MinHeight="780"
  WindowStartupLocation="CenterScreen" Background="{DynamicResource WindowBackground}" Foreground="{DynamicResource Ink}" FontFamily="Microsoft YaHei UI, Segoe UI" FontSize="13"
  UseLayoutRounding="True" Loaded="OnLoaded" Closing="OnClosing" PreviewMouseDown="OnWindowMouseDown">
  <Window.Resources>
@@ -315,7 +315,7 @@
       </Image>
      </Button>
      <TextBlock Text="蔚蓝助手" FontSize="19" FontWeight="SemiBold" Margin="4,0,0,6" />
-     <TextBlock Text="蓝色星原：旅谣自动化辅助" Foreground="{DynamicResource Muted}" FontSize="11" Margin="4,0,0,0" />
+     <TextBlock Text="蓝色星原：旅谣 · 定制版" Foreground="{DynamicResource Muted}" FontSize="11" Margin="4,0,0,0" />
     </StackPanel>
     <StackPanel Grid.Row="1" Margin="0,30,0,0">
      <RadioButton x:Name="HomeNavigation" Style="{StaticResource NavigationItem}" GroupName="Navigation" Tag="home" Checked="OnNavigate" IsChecked="{Binding IsHomePage, Mode=OneWay}" AutomationProperties.Name="主页">
@@ -345,8 +345,8 @@
     </StackPanel>
     <StackPanel Grid.Row="3" Margin="5,0,0,0">
      <Border Background="{DynamicResource DividerBrush}" Height="1" Margin="0,0,0,16" />
-     <TextBlock Text="AZUR ASSISTANT" Foreground="{DynamicResource Subtle}" FontSize="10" FontWeight="SemiBold" />
-     <TextBlock Text="v1.0.6" Foreground="{DynamicResource Subtle}" FontSize="11" Margin="0,6,0,0" />
+     <TextBlock Text="AZUR ASSISTANT · 定制版" Foreground="{DynamicResource Subtle}" FontSize="10" FontWeight="SemiBold" />
+     <TextBlock Text="v1.0.6-custom" Foreground="{DynamicResource Subtle}" FontSize="11" Margin="0,6,0,0" />
     </StackPanel>
    </Grid>
   </Border>
@@ -613,6 +613,9 @@
         <CheckBox x:Name="AutoConnectOption" Style="{StaticResource FeatureOption}" IsChecked="{Binding AutoConnect}" Content="启动助手后自动连接游戏画面" Margin="0,0,0,18" />
         <CheckBox x:Name="AutoRunDailyOption" Style="{StaticResource FeatureOption}" IsChecked="{Binding AutoRunDaily}" Content="启动助手后自动运行一条龙" Margin="0,0,0,18" />
         <Border Height="1" Background="{DynamicResource DividerBrush}" Margin="0,4,0,20" />
+        <CheckBox x:Name="SmoothHumanizedModeOption" Style="{StaticResource FeatureOption}" IsChecked="{Binding SmoothHumanizedMode}" Margin="0,0,0,18">
+         <StackPanel><TextBlock Text="顺滑拟人操控与加速导航" FontWeight="SemiBold"/><TextBlock Text="边飞边微调视角、途径点不断 W 衔接、120Hz 平滑镜头与贝塞尔鼠标、事件驱动上下坐骑" TextWrapping="Wrap" Foreground="{DynamicResource Muted}" FontSize="11" Margin="0,5,0,0"/></StackPanel>
+        </CheckBox>
         <CheckBox x:Name="RandomInteractionDelayOption" Style="{StaticResource FeatureOption}" IsChecked="{Binding RandomInteractionDelay}" Margin="0,0,0,18">
          <StackPanel><TextBlock Text="随机延迟" FontWeight="SemiBold"/><TextBlock Text="一条龙每次交互前额外等待 0–100 毫秒" Foreground="{DynamicResource Muted}" FontSize="11" Margin="0,5,0,0"/></StackPanel>
         </CheckBox>

@@ -6,7 +6,8 @@ namespace AzurAssistant.Runtime;
 public sealed record TaskRunOptions(TimeSpan? Timeout, Func<CancellationToken, Task>? PrepareAsync = null,
     bool RequiresGameInput = true, ResponseTiming? ResponseTiming = null,
     Func<TaskExecution, IGameInput, CancellationToken, Task>? PrepareWithExecutionAsync = null, bool RecoverForeground = false,
-    TimeSpan? MinimumClickInterval = null, TimeSpan? CaptureInterval = null, bool RandomInteractionDelay = false);
+    TimeSpan? MinimumClickInterval = null, TimeSpan? CaptureInterval = null, bool RandomInteractionDelay = false,
+    bool SmoothHumanizedMode = true);
 
 public sealed class TaskRunner(CapturePreviewService preview, InputCoordinator input, DailyLogStore log,
     IFailureScreenshotStore? failureScreenshots = null, FrameInterruptionPolicy? frameInterruption = null)
@@ -128,6 +129,7 @@ public sealed class TaskRunner(CapturePreviewService preview, InputCoordinator i
             try
             {
                 session.Lease = input.Acquire(options.ResponseTiming, execution);
+                ((IGameInput)session.Lease).SetSmoothHumanizedMode(options.SmoothHumanizedMode);
                 if (options.RandomInteractionDelay) session.Lease.SetInteractionDelay(() => Random.Shared.Next(101));
                 if (options.MinimumClickInterval is { } interval) session.Lease.SetClickInterval(execution, interval);
                 if (options.RecoverForeground) session.Lease.EnableForegroundRecovery(execution, message => log.Write(message));
@@ -172,7 +174,7 @@ public sealed class TaskRunner(CapturePreviewService preview, InputCoordinator i
                 await execution.WaitAsync(token);
                 var frames = new ExecutionFrameFeed(preview, execution, interruption);
                 var context = new TaskContext(frames, session.Lease, message => log.Write(message), failures, execution)
-                { StopRequest = (message, afterStop) => SignalStop(session, message, afterStop), Diagnostic = log.WriteDiagnostic };
+                { SmoothHumanizedMode = options.SmoothHumanizedMode, StopRequest = (message, afterStop) => SignalStop(session, message, afterStop), Diagnostic = log.WriteDiagnostic };
                 taskResult = await Task.Run(() => task.ExecuteAsync(context.ForTask(task.Name), token), token);
             }
             catch (Exception ex) { taskError = ex; }

@@ -22,16 +22,19 @@ internal sealed class RouteMount(TaskContext context, NavigationSession session)
     public async Task ExecuteAsync(RouteAction action, string map, CancellationToken token, NavigationObservation? prepared = null,
         Action<TimeSpan>? liftProgress = null, bool mountSelected = false, Action? selected = null)
     {
+        var smooth = context.SmoothHumanizedMode;
         var world = prepared ?? await session.PrepareRouteAsync(token, map);
         using var budget = context.Execution.CreateDeadline(token);
-        budget.CancelAfter(TimeSpan.FromSeconds(18 + (action.Seconds ?? 0)) + (action.Kind is "mount" or "dismount" ? 2 * TransitionDelay : TimeSpan.Zero));
+        budget.CancelAfter(smooth
+            ? TimeSpan.FromSeconds(20 + (action.Seconds ?? 0))
+            : TimeSpan.FromSeconds(18 + (action.Seconds ?? 0)) + (action.Kind is "mount" or "dismount" ? 2 * TransitionDelay : TimeSpan.Zero));
         var ct = budget.Token;
         if (action.Kind == "dismount")
         {
             await DismountAsync(world, ct);
             return;
         }
-        if (action.Kind == "mount") await context.Execution.DelayAsync(TransitionDelay, ct);
+        if (action.Kind == "mount") await context.Execution.DelayAsync(smooth ? TimeSpan.FromMilliseconds(150) : TransitionDelay, ct);
         var frame = (await session.WorldForInputAsync(world.Frame, ct)).Frame;
         if (action.Kind == "mount")
         {
@@ -47,12 +50,16 @@ internal sealed class RouteMount(TaskContext context, NavigationSession session)
             using (var hold = await context.Input.BeginKeyHoldAsync(frame, GameKey.Mount, ct))
             {
                 var start = context.Execution.Elapsed;
+                var minHold = smooth ? TimeSpan.FromMilliseconds(220) : TimeSpan.FromSeconds(2);
+                var requiredWheelFrames = smooth ? 2 : 1;
+                var wheelFrames = 0;
                 TemplateMatch? wheel;
                 do
                 {
                     frame = await RenewAsync(hold, frame, ct);
                     wheel = _hud.MatchWheel(frame);
-                } while (context.Execution.Elapsed - start < TimeSpan.FromSeconds(2) || wheel is null);
+                    wheelFrames = wheel is not null ? wheelFrames + 1 : 0;
+                } while (context.Execution.Elapsed - start < minHold || wheel is null || wheelFrames < requiredWheelFrames);
                 var angle = (action.Slot!.Value - 1) * Math.PI / 4;
                 // 「点击编辑轮盘」位于轮盘圆心下方约 22 像素；按实测位置换算，兼顾有无载具切换栏的布局。
                 var centerY = wheel.Center.Y - 22;
@@ -62,9 +69,9 @@ internal sealed class RouteMount(TaskContext context, NavigationSession session)
                 await context.Input.ClickAsync(frame, point, ct);
                 selected?.Invoke();
             }
-            await context.Execution.DelayAsync(TransitionDelay, ct);
+            await context.Execution.DelayAsync(smooth ? TimeSpan.FromMilliseconds(320) : TransitionDelay, ct);
             await session.WaitAsync(o => o.Page == NavigationPage.World && IsExpectedMount(o.Frame),
-                "确认骑乘及坐骑类型", ct, 7, 200, NavigationStability.Page, observationOnly: true);
+                "确认骑乘及坐骑类型", ct, smooth ? 8 : 7, smooth ? 120 : 200, NavigationStability.Page, observationOnly: true);
             session.SetMount(true, flying);
         }
         else
@@ -89,7 +96,8 @@ internal sealed class RouteMount(TaskContext context, NavigationSession session)
 
     internal async Task DismountAsync(NavigationObservation world, CancellationToken token)
     {
-        await context.Execution.DelayAsync(TransitionDelay, token);
+        var smooth = context.SmoothHumanizedMode;
+        await context.Execution.DelayAsync(smooth ? TimeSpan.FromMilliseconds(150) : TransitionDelay, token);
         var frame = (await session.WorldForInputAsync(world.Frame, token)).Frame;
         if (!Riding(frame))
         {
@@ -98,15 +106,15 @@ internal sealed class RouteMount(TaskContext context, NavigationSession session)
             return;
         }
         await context.Input.PressKeyAsync(frame, GameKey.Mount, token);
-        await context.Execution.DelayAsync(TransitionDelay, token);
+        await context.Execution.DelayAsync(smooth ? TimeSpan.FromMilliseconds(300) : TransitionDelay, token);
         await session.WaitAsync(o => o.Page == NavigationPage.World && OnFoot(o.Frame),
-            "确认结束骑乘", token, 7, 200, NavigationStability.Page, observationOnly: true);
+            "确认结束骑乘", token, smooth ? 8 : 7, smooth ? 120 : 200, NavigationStability.Page, observationOnly: true);
         session.SetMount(false);
     }
 
     private async Task<FrameSnapshot> RenewAsync(IContinuousKeyHold hold, FrameSnapshot previous, CancellationToken token)
     {
-        await context.Execution.DelayAsync(TimeSpan.FromMilliseconds(60), token);
+        await context.Execution.DelayAsync(TimeSpan.FromMilliseconds(context.SmoothHumanizedMode ? 30 : 60), token);
         var next = await context.Frames.ReadForInputCheckAsync(previous.SystemTimestamp, token);
         if (next is null || next.Id <= previous.Id || !previous.SameViewport(next)) throw new ObservationInvalidatedException();
         await hold.RefreshAsync(next, token);

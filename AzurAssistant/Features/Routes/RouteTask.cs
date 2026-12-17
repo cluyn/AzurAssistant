@@ -33,6 +33,16 @@ public sealed class RouteTask(INavigationRecognizer recognizer, RouteDefinition 
         }
     }
 
+    internal static bool CanFlowIntoNext(RouteDefinition route, int index, string defaultMapId, bool autoPickup)
+    {
+        if (autoPickup || index < 0 || index + 1 >= route.Points.Count) return false;
+        var current = route.Points[index];
+        var next = route.Points[index + 1];
+        return current.TeleportId is null && current.Action is null
+            && next.TeleportId is null && next.Action is null
+            && (current.Map?.Id ?? defaultMapId) == (next.Map?.Id ?? defaultMapId);
+    }
+
     internal static TimeSpan DeadlineAfterMapFix(double distance, TimeSpan elapsed, TimeSpan expires, ref double bestDistance)
     {
         if (!double.IsFinite(distance) || distance < 0 || distance > bestDistance - 6 || elapsed >= expires) return expires;
@@ -95,6 +105,7 @@ public sealed class RouteTask(INavigationRecognizer recognizer, RouteDefinition 
                 else navigationContext.Log("特殊奇波检测失败：" + ex.Message);
             }
         });
+        CoordinateMover? mover = null;
         try
         {
             if (autoPickup && pickup is null) throw new NavigationException("自动拾取能力未装配，路线未启动。");
@@ -107,7 +118,6 @@ public sealed class RouteTask(INavigationRecognizer recognizer, RouteDefinition 
             var riding = new RouteMount(context, session);
             var activeMapId = firstMap.Id;
             var checkInitialRiding = true;
-            CoordinateMover? mover = null;
             MapPosition? finalArrival = null;
             RouteAction? activeMount = null;
             TimeSpan liftApplied = TimeSpan.Zero;
@@ -140,6 +150,7 @@ public sealed class RouteTask(INavigationRecognizer recognizer, RouteDefinition 
                 }
                 catch (RouteEncounter encounter) when (watch is not null)
                 {
+                    mover?.ReleaseCarriedHold();
                     Trace?.Break();
                     using var suspended = await SuspendSwitchAsync(token);
                     watch.Watching = false;
@@ -160,7 +171,8 @@ public sealed class RouteTask(INavigationRecognizer recognizer, RouteDefinition 
                             await riding.ExecuteAsync(activeMount, activeMapId, token, location);
                             location = await session.PrepareRouteAsync(token, activeMapId);
                         }
-                        mover = new CoordinateMover(context, session, location, riding.OnFoot, autoPickup);
+                        mover?.ReleaseCarriedHold();
+                        mover = new CoordinateMover(context, session, location, riding.OnFoot, autoPickup) { HoldToken = token };
                         context.Log($"已确认脱战并重新定位于 {location.Position}，继续路线");
                     }
                     catch (NavigationException ex)
@@ -170,6 +182,7 @@ public sealed class RouteTask(INavigationRecognizer recognizer, RouteDefinition 
                     && ex is not HomeTurnRecoveryException
                     && ex is NavigationException or InputUnavailableException or InterruptedDragException or OperationCanceledException)
                 {
+                    mover?.ReleaseCarriedHold();
                     Trace?.Break();
                     context.Input.ReleaseAll();
                     session.ObserveRouteWorld = null;
@@ -183,6 +196,7 @@ public sealed class RouteTask(INavigationRecognizer recognizer, RouteDefinition 
                 }
                 finally { if (watch is not null) watch.Watching = false; }
             }
+            mover?.ReleaseCarriedHold();
             if (pendingScreenshots is not null)
             {
                 // Drain a scene still being written at the final action or combat boundary.
@@ -195,6 +209,7 @@ public sealed class RouteTask(INavigationRecognizer recognizer, RouteDefinition 
             async Task CompleteScreenshotsAsync()
             {
                 if (pendingScreenshots?.Take() is not { } saved) return;
+                mover?.ReleaseCarriedHold();
                 token.ThrowIfCancellationRequested();
                 using var suspended = await SuspendSwitchAsync(token);
                 context.Input.ReleaseAll();
@@ -211,6 +226,7 @@ public sealed class RouteTask(INavigationRecognizer recognizer, RouteDefinition 
                 context.Log($"路线 {route.Name}：{i + 1}/{route.Points.Count}，{point.Name}");
                 var map = point.Map is { } owner ? recognizer.Maps.Single(m => m.Id == owner.Id) : firstMap;
                 session.ObserveRouteWorld = null;
+                if (point.Action is not null || point.TeleportId is not null) mover?.ReleaseCarriedHold();
                 if (point.Action?.Kind == RouteDefinition.SweepAction)
                 {
                     using var suspended = await SuspendSwitchAsync(token);
@@ -228,8 +244,9 @@ public sealed class RouteTask(INavigationRecognizer recognizer, RouteDefinition 
                 if (point.Action?.Kind is "attack" or RouteDefinition.HeavyAttackAction or "switch" or "skill")
                 {
                     using var suspended = await SuspendSwitchAsync(token);
-                    var settle = TimeSpan.FromMilliseconds(500);
-                    await context.Execution.DelayAsync(settle, token);
+                    var preSettle = TimeSpan.FromMilliseconds(context.SmoothHumanizedMode ? 120 : 500);
+                    var postSettle = TimeSpan.FromMilliseconds(context.SmoothHumanizedMode ? 180 : 500);
+                    await context.Execution.DelayAsync(preSettle, token);
                     var world = await session.WaitAsync(o => o.Page == NavigationPage.World, "角色操作前确认大世界",
                         token, stableMilliseconds: 0, requestFreshFrame: true, observe: session.WorldPageReader);
                     if (point.Action.Kind == "switch")
@@ -259,7 +276,7 @@ public sealed class RouteTask(INavigationRecognizer recognizer, RouteDefinition 
                         var duration = heavy ? TimeSpan.FromSeconds(1) : TimeSpan.FromMilliseconds(60);
                         await context.Input.HoldCurrentMouseAsync(world.Frame, duration, token);
                     }
-                    await context.Execution.DelayAsync(settle, token);
+                    await context.Execution.DelayAsync(postSettle, token);
                     mover = null;
                     finalArrival = null;
                     return;
@@ -341,7 +358,7 @@ public sealed class RouteTask(INavigationRecognizer recognizer, RouteDefinition 
                         start = await riding.EnsureOnFootAsync(start, token);
                         checkInitialRiding = false;
                     }
-                    mover = new CoordinateMover(context, session, start, riding.OnFoot, autoPickup);
+                    mover = new CoordinateMover(context, session, start, riding.OnFoot, autoPickup) { HoldToken = token };
                     if (departure is not null) mover.ResumeFromMap(departure);
                 }
                 using var deadline = context.Execution.CreateDeadline(token);
@@ -358,6 +375,7 @@ public sealed class RouteTask(INavigationRecognizer recognizer, RouteDefinition 
                     deadline.CancelAfter(expires - elapsed);
                 }
                 var target = map.Position(point.X!.Value, point.Y!.Value);
+                var flowThrough = context.SmoothHumanizedMode && CanFlowIntoNext(route, i, firstMap.Id, autoPickup);
                 while (true)
                 {
                     var generation = context.Execution.Generation;
@@ -371,15 +389,16 @@ public sealed class RouteTask(INavigationRecognizer recognizer, RouteDefinition 
                             if (mover is null)
                             {
                                 var start = await session.PrepareRouteAsync(deadline.Token, map.Id);
-                                mover = new CoordinateMover(context, session, start, riding.OnFoot, autoPickup);
+                                mover = new CoordinateMover(context, session, start, riding.OnFoot, autoPickup) { HoldToken = token };
                             }
                         }
                         if (markers is not null) session.ObserveRouteWorld = markers.Observe;
-                        finalArrival = await mover.MoveAsync(target, deadline.Token, maximumDistance: double.PositiveInfinity,
-                            verifiedMapDistance: VerifiedMapProgress);
+                        finalArrival = await mover!.MoveAsync(target, deadline.Token, maximumDistance: double.PositiveInfinity,
+                            verifiedMapDistance: VerifiedMapProgress, flowThrough: flowThrough);
                     }
                     catch (RouteMarkerFound found)
                     {
+                        mover?.ReleaseCarriedHold();
                         context.Input.ReleaseAll();
                         session.ObserveRouteWorld = null;
                         RouteMarkers.Pictures? pictures = null;
@@ -398,11 +417,11 @@ public sealed class RouteTask(INavigationRecognizer recognizer, RouteDefinition 
                                 catch (Exception e) when (e is System.IO.IOException or UnauthorizedAccessException)
                                 { context.Log("特殊标记的地区地图截图保存失败：" + e.Message); }
                             }, mapShownSettle: found.Kibo && pictures is not null ? SpecialKiboMapSettle : TimeSpan.Zero);
-                        if (session.Flying && anchor.HasConfirmedHeading) mover.ResumeFromMap(anchor);
+                        if (session.Flying && anchor.HasConfirmedHeading) mover!.ResumeFromMap(anchor);
                         else
                         {
-                            try { mover = new CoordinateMover(context, session, await session.LocateNearAnchorAsync(anchor, deadline.Token), riding.OnFoot, autoPickup); }
-                            catch (MinimapUnavailableException) { mover = new CoordinateMover(context, session, anchor.World with { Position = anchor.Position }, riding.OnFoot, autoPickup); }
+                            try { mover = new CoordinateMover(context, session, await session.LocateNearAnchorAsync(anchor, deadline.Token), riding.OnFoot, autoPickup) { HoldToken = token }; }
+                            catch (MinimapUnavailableException) { mover = new CoordinateMover(context, session, anchor.World with { Position = anchor.Position }, riding.OnFoot, autoPickup) { HoldToken = token }; }
                         }
                         continue;
                     }
@@ -422,11 +441,16 @@ public sealed class RouteTask(INavigationRecognizer recognizer, RouteDefinition 
                     }
                     catch (ObservationInvalidatedException)
                     {
+                        mover?.ReleaseCarriedHold();
                         context.Input.ReleaseAll();
                         context.Log("重新确认坐标点后继续采集");
                     }
                 }
-                if (i == route.Points.Count - 1 && finalArrival is not null) await mover!.ConfirmArrivalAsync(finalArrival, token);
+                if (i == route.Points.Count - 1)
+                {
+                    mover?.ReleaseCarriedHold();
+                    if (finalArrival is not null) await mover!.ConfirmArrivalAsync(finalArrival, token);
+                }
             }
 
         }
@@ -436,6 +460,7 @@ public sealed class RouteTask(INavigationRecognizer recognizer, RouteDefinition 
         }
         finally
         {
+            mover?.ReleaseCarriedHold();
             try
             {
                 if (markerWorker is not null)
@@ -452,7 +477,11 @@ public sealed class RouteTask(INavigationRecognizer recognizer, RouteDefinition 
                     catch (Exception ex) { context.Log("定时切换角色停止：" + ex.Message); }
                 }
             }
-            finally { context.Input.ReleaseAll(); }
+            finally
+            {
+                mover?.ReleaseCarriedHold();
+                context.Input.ReleaseAll();
+            }
         }
         void OnAmbientKibo(RouteMarkerFound found)
         {
