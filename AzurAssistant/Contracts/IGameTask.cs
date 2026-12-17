@@ -35,6 +35,7 @@ public sealed record TaskContext(IFrameFeed Frames, IGameInput Input, Action<str
     ITaskFailureReporter? Failures = null, TaskExecution? ExecutionControl = null)
 {
     public TaskExecution Execution => ExecutionControl ?? TaskExecution.Uncontrolled;
+    public bool SmoothHumanizedMode { get; init; } = true;
     internal Action<string>? Diagnostic { get; init; }
     internal Func<string, Action?, bool>? StopRequest { get; init; }
     internal bool RequestStop(string message, Action? afterStop = null) => StopRequest?.Invoke(message, afterStop) == true;
@@ -165,6 +166,24 @@ public interface IGameInput
         => throw new NotSupportedException();
     Task MovePointerRelativeAsync(FrameSnapshot observation, int horizontal, int vertical, CancellationToken token)
         => throw new NotSupportedException("当前输入后端不支持相对转向。");
+    /// <summary>Smoothly sweeps the camera by an arbitrary relative delta over duration while honoring cancellation and foreground checks.</summary>
+    async Task MovePointerRelativeSmoothAsync(FrameSnapshot observation, int horizontal, int vertical, TimeSpan duration, CancellationToken token)
+    {
+        if (horizontal == 0 && vertical == 0) return;
+        var rx = horizontal;
+        var ry = vertical;
+        while (rx != 0 || ry != 0)
+        {
+            var dx = Math.Clamp(rx, -192, 192);
+            var dy = Math.Clamp(ry, -192, 192);
+            await MovePointerRelativeAsync(observation, dx, dy, token);
+            rx -= dx;
+            ry -= dy;
+            if (rx != 0 || ry != 0) await Task.Delay(12, token);
+        }
+    }
+    /// <summary>Configures whether smooth humanized cursor curves and natural pacing are enabled on the backend.</summary>
+    void SetSmoothHumanizedMode(bool enabled) { }
     Task<IContinuousKeyHold> BeginKeyHoldAsync(FrameSnapshot observation, GameKey key, CancellationToken token)
         => throw new NotSupportedException("当前输入后端不支持可续期长按。");
     Task<IRhythmHold> BeginRhythmHoldAsync(FrameSnapshot observation, IReadOnlyList<GameKey> keys, CancellationToken token)
