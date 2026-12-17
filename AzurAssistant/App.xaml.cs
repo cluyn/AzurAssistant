@@ -11,6 +11,7 @@ public partial class App : Application
     private Mutex? _instance;
     private bool _ownsInstance;
     private DailyLogStore? _log;
+    private KiboWebCompanion? _kiboWeb;
     protected override async void OnStartup(StartupEventArgs e)
     {
         base.OnStartup(e);
@@ -82,6 +83,7 @@ public partial class App : Application
             }
             _log = new DailyLogStore(Path.Combine(paths.UserDirectory, "logs"));
             _log.Write($"助手进程启动：{System.IO.Path.GetFileName(Environment.ProcessPath)}；Windows {Environment.OSVersion.Version}；目标游戏进程：AzurPromilia.exe");
+            _kiboWeb = KiboWebCompanion.StartIfInstalled(paths.UserDirectory, _log);
             MainWindow = Bootstrapper.CreateWindow(options.RunDaily, enableStartupActions: !options.SkipStartupActions,
                 exitAfterDaily: options.ExitAfterDaily, startupLog: _log, startupTaskGroup: options.TaskGroup);
             if (splash != null)
@@ -134,6 +136,8 @@ public partial class App : Application
 
     protected override void OnExit(ExitEventArgs e)
     {
+        _kiboWeb?.Dispose();
+        _kiboWeb = null;
         _log?.Write($"助手进程退出；退出码={e.ApplicationExitCode}；进程结束不代表任务成功，请核对最终结果日志");
         if (_ownsInstance) _instance?.ReleaseMutex();
         _instance?.Dispose();
