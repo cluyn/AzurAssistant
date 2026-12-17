@@ -1,0 +1,127 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content" />
+  <meta name="color-scheme" content="light dark" />
+  <meta name="theme-color" media="(prefers-color-scheme: light)" content="#f3f7f6" />
+  <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#0e1416" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+  <title>特殊奇波扫描记录 · 蔚蓝助手</title>
+  <link rel="stylesheet" href="/app.css" />
+</head>
+<body>
+  <!-- Password Unlock View (top-aligned so mobile keyboard never obscures submit button) -->
+  <main id="auth-view" class="auth-shell" hidden>
+    <section class="auth-card" aria-labelledby="auth-heading">
+      <div class="auth-brand">
+        <span class="brand-badge" aria-hidden="true">✦</span>
+        <div>
+          <h1 id="auth-heading">特殊奇波扫描记录</h1>
+          <p class="auth-sub">蔚蓝助手实时看板 · 密码保护</p>
+        </div>
+      </div>
+
+      <form id="login-form" class="auth-form" method="post" action="/api/auth/login">
+        <div class="field-group">
+          <label for="current-password">访问密码</label>
+          <div class="password-row">
+            <input
+              type="password"
+              id="current-password"
+              name="password"
+              autocomplete="current-password"
+              autocapitalize="none"
+              autocorrect="off"
+              spellcheck="false"
+              enterkeyhint="done"
+              placeholder="输入访问密码"
+              required
+            />
+            <button type="button" id="toggle-password" class="ghost-btn" aria-pressed="false" aria-label="显示密码">
+              显示
+            </button>
+          </div>
+        </div>
+        <p id="auth-error" class="auth-error" role="alert" aria-live="polite" hidden></p>
+        <button type="submit" id="login-submit" class="primary-btn">解锁查看记录</button>
+      </form>
+    </section>
+  </main>
+
+  <!-- Main Feed View -->
+  <div id="app-view" class="app-shell" hidden>
+    <header class="top-bar">
+      <div class="top-bar-inner">
+        <div class="title-wrap">
+          <h1 class="app-title">特殊奇波扫描记录</h1>
+          <span id="live-pill" class="live-pill" data-state="connecting">
+            <span class="live-dot" aria-hidden="true"></span>
+            <span id="live-label">连接中</span>
+          </span>
+        </div>
+        <div class="top-actions">
+          <button type="button" id="refresh-btn" class="icon-btn" aria-label="刷新记录" title="立即刷新">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M21 12a9 9 0 1 1-2.64-6.36" />
+              <polyline points="21 3 21 9 15 9" />
+            </svg>
+          </button>
+          <button type="button" id="logout-btn" class="icon-btn" aria-label="锁定退出" title="锁定退出">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="3" y="11" width="18" height="11" rx="2" ry="2" />
+              <path d="M7 11V7a5 5 0 0 1 10 0v4" />
+            </svg>
+          </button>
+        </div>
+      </div>
+
+      <div class="meta-strip">
+        <span id="summary-text" class="summary-text">正在读取…</span>
+        <span id="updated-time" class="updated-time"></span>
+      </div>
+
+      <nav id="date-bar" class="date-bar" aria-label="按日期筛选"></nav>
+    </header>
+
+    <main class="feed-main">
+      <div id="empty-state" class="empty-state" hidden>
+        <p class="empty-title">暂无特殊奇波截图</p>
+        <p class="empty-desc">助手扫图发现特殊奇波后会自动实时出现在这里。</p>
+      </div>
+      <div id="cards-list" class="cards-list" aria-live="polite"></div>
+    </main>
+  </div>
+
+  <!-- Fullscreen Lightbox Modal (native dialog + closedby="any" + Safari fallback) -->
+  <dialog id="lightbox" class="lightbox" closedby="any" aria-labelledby="lightbox-title">
+    <div class="lightbox-frame">
+      <header class="lightbox-header">
+        <div class="lightbox-meta">
+          <h2 id="lightbox-title" class="lightbox-title"></h2>
+          <span id="lightbox-subtitle" class="lightbox-subtitle"></span>
+        </div>
+        <button type="button" id="lightbox-close" class="lb-btn" aria-label="关闭大图">关闭</button>
+      </header>
+
+      <div id="lightbox-stage" class="lightbox-stage">
+        <img id="lightbox-img" class="lightbox-img" alt="" decoding="async" />
+        <div id="lightbox-spinner" class="lightbox-spinner" hidden>加载中…</div>
+      </div>
+
+      <footer class="lightbox-footer">
+        <div id="lightbox-pair-tabs" class="pair-tabs" role="tablist" aria-label="切换现场与地图"></div>
+        <div class="lightbox-nav">
+          <button type="button" id="lb-zoom-reset" class="lb-btn" hidden>100%</button>
+          <a id="lb-raw-link" class="lb-btn" target="_blank" rel="noopener">原图</a>
+          <button type="button" id="lb-prev" class="lb-btn" aria-label="上一条">上一条</button>
+          <button type="button" id="lb-next" class="lb-btn" aria-label="下一条">下一条</button>
+        </div>
+      </footer>
+    </div>
+  </dialog>
+
+  <script src="/app.js" defer></script>
+</body>
+</html>
