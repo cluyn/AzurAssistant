@@ -36,6 +36,7 @@ internal sealed class RouteSwitchPulse(
         var fastSwitches = 0;
         var fastSwitchesSinceLog = 0;
         TimeSpan? lastFastLogAt = null;
+        TimeSpan? lastErrorLogAt = null;
 
         while (true)
         {
@@ -90,6 +91,15 @@ internal sealed class RouteSwitchPulse(
             }
             catch (OperationCanceledException) when (!token.IsCancellationRequested) { }
             catch (InputUnavailableException) { }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                var now = context.Execution.Elapsed;
+                if (lastErrorLogAt is null || now - lastErrorLogAt.Value >= TimeSpan.FromSeconds(15))
+                {
+                    lastErrorLogAt = now;
+                    context.Log($"定时切换角色暂缓，将自动重试：{ex.Message}");
+                }
+            }
 
             await context.Execution.DelayAsync(retryDelay, token);
         }

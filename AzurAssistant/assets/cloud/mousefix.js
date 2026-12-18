@@ -147,7 +147,8 @@
         target.dispatchEvent(new MouseEvent('mousemove', {
           bubbles: true, cancelable: true, composed: true, view: window,
           clientX: cx, clientY: cy, screenX: window.screenX + cx, screenY: window.screenY + cy,
-          movementX: sx, movementY: sy, buttons: 0, shiftKey: false, ctrlKey: false, altKey: false, metaKey: false
+          movementX: sx, movementY: sy, buttons: 0,
+          shiftKey: mods.shiftKey, ctrlKey: mods.ctrlKey, altKey: mods.altKey, metaKey: mods.metaKey
         }));
         restX -= sx; restY -= sy; events++;
       }

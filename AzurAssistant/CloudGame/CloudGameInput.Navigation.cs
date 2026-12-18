@@ -99,6 +99,63 @@ internal sealed partial class CloudGameInput
         if (!holding) await SettleAsync(token);
     }
 
+    public async Task MovePointerRelativeSmoothAsync(FrameSnapshot frame, int horizontal, int vertical, TimeSpan duration, CancellationToken token)
+    {
+        if (horizontal == 0 && vertical == 0) return;
+        if (horizontal is >= -240 and <= 240 && vertical is >= -240 and <= 240 && duration <= TimeSpan.Zero)
+        {
+            await MovePointerRelativeAsync(frame, horizontal, vertical, token);
+            return;
+        }
+        RequireDrivenByAssistant("相对转向");
+        token.ThrowIfCancellationRequested();
+        Map(frame, new ClientPoint(0, 0), FrameSnapshot.NavigationInputMaxAge);
+        bool holding;
+        lock (_gate)
+        {
+            if (_leftHeld) throw new InvalidOperationException("鼠标按住时不能转向。");
+            if (_continuous is { Key: not GameKey.Forward }) throw new InvalidOperationException("请先结束骑乘或升降操作。");
+            holding = _continuous is not null;
+        }
+        var chunks = (int)Math.Max(1L, Math.Max((Math.Abs((long)horizontal) + 191L) / 192L, (Math.Abs((long)vertical) + 191L) / 192L));
+        var stepDelayMs = chunks > 1 && duration > TimeSpan.Zero
+            ? (int)Math.Clamp(Math.Round(duration.TotalMilliseconds / (chunks - 1)), 12, 40)
+            : 12;
+        var rx = horizontal;
+        var ry = vertical;
+        var totalEvents = 0;
+        var lastTarget = "";
+        while (rx != 0 || ry != 0)
+        {
+            token.ThrowIfCancellationRequested();
+            if (host.NetworkGuardActive && (host.NetworkPaused || host.Status.Stage == CloudPageStage.Reconnecting))
+                throw new ObservationInvalidatedException();
+            ValidateHeld(frame);
+            lock (_gate)
+            {
+                if (_leftHeld) throw new InvalidOperationException("鼠标按住时不能转向。");
+                if (_continuous is { Key: not GameKey.Forward }) throw new InvalidOperationException("请先结束骑乘或升降操作。");
+                holding = _continuous is not null;
+            }
+            var dx = Math.Clamp(rx, -192, 192);
+            var dy = Math.Clamp(ry, -192, 192);
+            var result = await host.AssistMoveAsync(dx, dy);
+            if (!result.Ok)
+                throw new InvalidOperationException($"网页没有接受转向移动（{result.Reason ?? "未知原因"}，已派发 {result.Events} 个事件）。");
+            host.NoteInput();
+            totalEvents += result.Events;
+            lastTarget = result.Target;
+            rx -= dx;
+            ry -= dy;
+            if (rx != 0 || ry != 0) await Task.Delay(stepDelayMs, token);
+        }
+        var turns = Interlocked.Increment(ref _turns);
+        Interlocked.Add(ref _turnEvents, totalEvents);
+        host.Log($"平滑转向输入：dx={horizontal}{(vertical != 0 ? $"，dy={vertical}" : "")}（分 {chunks} 包，网页事件 {totalEvents} 个，目标 {lastTarget}" +
+            $"{(holding ? "，按住 W 中" : $"，之后等 {host.Latency.Settle.TotalMilliseconds:0} 毫秒")}；本次运行第 {turns} 次）");
+        if (!holding) await SettleAsync(token);
+    }
+
     /// <summary>Short steps and turns belong to automatic runs (routes, navigation test, the recording takeover).</summary>
     private void RequireDrivenByAssistant(string what)
     {

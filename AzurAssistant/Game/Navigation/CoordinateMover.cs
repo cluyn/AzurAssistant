@@ -34,7 +34,7 @@ public sealed class CoordinateMover(TaskContext context, NavigationSession sessi
     private TimeSpan _carriedLastTurn;
     private string? _postLiftMapId;
     private (GameKey Key, TimeSpan Duration)? _queuedFlightLift;
-    private TimeSpan _lastFlightBoostAt = TimeSpan.MinValue;
+    private TimeSpan? _lastFlightBoostAt;
 
     internal CancellationToken HoldToken { get; init; }
     internal bool HasCarriedHold => _carriedHold is not null && _carriedHoldGeneration == context.Execution.Generation;
@@ -84,7 +84,6 @@ public sealed class CoordinateMover(TaskContext context, NavigationSession sessi
         _carriedRenewedFrame = null;
         _carriedMotion = null;
         _carriedLastTurn = default;
-        _queuedFlightLift = null;
         if (hold is not null)
         {
             try { hold.Dispose(); }
@@ -92,7 +91,11 @@ public sealed class CoordinateMover(TaskContext context, NavigationSession sessi
         }
     }
 
-    public void Dispose() => ReleaseCarriedHold();
+    public void Dispose()
+    {
+        _queuedFlightLift = null;
+        ReleaseCarriedHold();
+    }
 
     private async Task ReleaseCarriedHoldAndBrakeAsync(NavigationObservation? last, MapPosition target, int generation, CancellationToken token)
     {
@@ -276,7 +279,7 @@ public sealed class CoordinateMover(TaskContext context, NavigationSession sessi
         bool PromptReadyNearTarget(NavigationObservation obs) =>
             stopWhenPromptVisible is not null && (!session.Mounted || session.Flying)
             && obs.Position is { } p && p.SameMap(target)
-            && p.DistanceTo(target) <= Math.Max(4.2, arrivalRadius + 1.5)
+            && p.DistanceTo(target) <= PromptStopRadius(arrivalRadius, session.Flying)
             && stopWhenPromptVisible(obs.Frame);
         ForwardMotion? motion = null;
         var continueCarried = false;
@@ -324,6 +327,8 @@ public sealed class CoordinateMover(TaskContext context, NavigationSession sessi
                 await ReleaseCarriedHoldAndBrakeAsync(_lastVerified, target, generation, token);
             }
         }
+        if (!continueCarried && _queuedFlightLift is not null)
+            await FlushQueuedFlightLiftAsync(generation, token);
         var bestProgressDistance = double.PositiveInfinity;
         var lastProgressAt = context.Execution.Elapsed;
         void RecordProgress(double distance)
@@ -548,6 +553,8 @@ public sealed class CoordinateMover(TaskContext context, NavigationSession sessi
                     current = await LocateAsync("停止后确认点位", token, context.SmoothHumanizedMode ? 120 : 350);
                     if (current.Position!.DistanceTo(target) <= arrivalRadius || PromptReadyNearTarget(current))
                     {
+                        if (_queuedFlightLift is not null)
+                            await FlushQueuedFlightLiftAsync(generation, token);
                         _lastVerified = current;
                         _lastVerifiedGeneration = context.Execution.Generation;
                         return PromptReadyNearTarget(current) ? current.Position! : target;
@@ -631,22 +638,48 @@ public sealed class CoordinateMover(TaskContext context, NavigationSession sessi
                     if (session.Flying)
                     {
                         var distBeforeFlightTurn = current.Position!.DistanceTo(target);
+                        if (distBeforeFlightTurn <= arrivalRadius)
+                        {
+                            turnSwitchSuspend?.Dispose();
+                            turnSwitchSuspend = null;
+                            continue;
+                        }
                         if (context.SmoothHumanizedMode && distBeforeFlightTurn < 85 && Math.Abs(error) > 55)
                         {
                             // Anti-orbit close-range pivot: never hold W for 1.2s while turning >55 deg
                             // inside 85px of the target, which flies past in a circle and loops.
+                            // Use at least 220ms (FlightTurnDuration floor) + an optional zero-mouse alignment tap
+                            // so the mount body finishes aligning to the already-turned camera without double-turning.
+                            var pivotMs = (int)Math.Clamp(
+                                Math.Round(Math.Min(FlightTurnDuration(error), Math.Max(220, distBeforeFlightTurn * 4.5))),
+                                220, 320);
                             try
                             {
                                 var pivotFrame = await session.ShortStepFrameAsync(current, token);
-                                await context.Input.HoldKeyAsync(pivotFrame, GameKey.Forward, TimeSpan.FromMilliseconds(220), token);
+                                await context.Input.HoldKeyAsync(pivotFrame, GameKey.Forward, TimeSpan.FromMilliseconds(pivotMs), token);
+                                await context.Execution.DelayAsync(TimeSpan.FromMilliseconds(90), token);
+                                current = await LocateAsync("近点大角转向后重新定位", token, 90);
+                                var distAfterPivot = current.Position!.DistanceTo(target);
+                                if (distAfterPivot > arrivalRadius && distAfterPivot <= distBeforeFlightTurn + 10
+                                    && current.FacingDegrees is { } firstPivotFacing)
+                                {
+                                    var remainingPivotErr = Math.Abs(CameraSteering.Difference(
+                                        CameraSteering.Bearing(current.Position!, target),
+                                        CameraSteering.Difference(firstPivotFacing - 90, 0)));
+                                    if (remainingPivotErr > 25)
+                                    {
+                                        var settleFrame = await session.ShortStepFrameAsync(current, token);
+                                        await context.Input.HoldKeyAsync(settleFrame, GameKey.Forward, TimeSpan.FromMilliseconds(140), token);
+                                        await context.Execution.DelayAsync(TimeSpan.FromMilliseconds(90), token);
+                                        current = await LocateAsync("近点大角转向补对齐", token, 90);
+                                    }
+                                }
                             }
                             finally
                             {
                                 turnSwitchSuspend?.Dispose();
                                 turnSwitchSuspend = null;
                             }
-                            await context.Execution.DelayAsync(TimeSpan.FromMilliseconds(90), token);
-                            current = await LocateAsync("近点大角转向后重新定位", token, 90);
                             if (current.FacingDegrees is { } pivotedFacing)
                                 motion = motion with { Heading = CameraSteering.Difference(pivotedFacing - 90, 0) };
                             else
@@ -1075,10 +1108,43 @@ public sealed class CoordinateMover(TaskContext context, NavigationSession sessi
         }
     }
 
-    private async Task HoldFlightClimbAsync(FrameSnapshot startFrame, TimeSpan duration, CancellationToken token)
+    internal static double PromptStopRadius(double arrivalRadius, bool flying) =>
+        flying ? Math.Max(18.0, arrivalRadius + 6.0) : Math.Max(4.2, arrivalRadius + 1.5);
+
+    private async Task FlushQueuedFlightLiftAsync(int generation, CancellationToken token)
     {
+        if (!session.Flying || _queuedFlightLift is not { } pending) return;
+        if (generation != context.Execution.Generation)
+        {
+            _queuedFlightLift = null;
+            return;
+        }
+        ReleaseCarriedHold();
+        var started = context.Execution.Elapsed;
+        var label = pending.Key == GameKey.Jump ? "上升" : "下降";
+        context.Log($"补执行排队中的飞行{label} {pending.Duration.TotalSeconds:0.#} 秒");
+        try
+        {
+            var fresh = await LocateAsync($"补执行飞行{label}前确认画面", token, 0);
+            await HoldFlightKeyAsync(fresh.Frame, pending.Key, pending.Duration, token);
+            _queuedFlightLift = null;
+        }
+        catch (ObservationInvalidatedException)
+        {
+            var remaining = pending.Duration - (context.Execution.Elapsed - started);
+            _queuedFlightLift = remaining > TimeSpan.FromMilliseconds(120) ? (pending.Key, remaining) : null;
+            throw;
+        }
+    }
+
+    private Task HoldFlightClimbAsync(FrameSnapshot startFrame, TimeSpan duration, CancellationToken token) =>
+        HoldFlightKeyAsync(startFrame, GameKey.Jump, duration, token);
+
+    private async Task HoldFlightKeyAsync(FrameSnapshot startFrame, GameKey key, TimeSpan duration, CancellationToken token)
+    {
+        using var liftSwitchSuspend = session.SuspendAmbientInput is { } suspendLift ? await suspendLift(token) : null;
         var frame = startFrame;
-        using var climbHold = await context.Input.BeginKeyHoldAsync(frame, GameKey.Jump, token);
+        using var liftHold = await context.Input.BeginKeyHoldAsync(frame, key, token);
         var stop = context.Execution.Elapsed + duration;
         while (context.Execution.Elapsed < stop)
         {
@@ -1089,10 +1155,15 @@ public sealed class CoordinateMover(TaskContext context, NavigationSession sessi
                 break;
             }
             await context.Execution.DelayAsync(TimeSpan.FromMilliseconds(60), token);
-            var next = await context.Frames.ReadForInputCheckAsync(frame.SystemTimestamp, token);
+            using var readDeadline = context.Execution.CreateDeadline(token);
+            readDeadline.CancelAfter(TimeSpan.FromMilliseconds(1500));
+            FrameSnapshot? next;
+            try { next = await context.Frames.ReadForInputCheckAsync(frame.SystemTimestamp, readDeadline.Token); }
+            catch (OperationCanceledException) when (!token.IsCancellationRequested)
+            { throw new ObservationInvalidatedException(expiredBeforeInput: true); }
             if (next is null || next.Id <= frame.Id || !frame.SameViewport(next))
                 throw new ObservationInvalidatedException();
-            await climbHold.RefreshAsync(next, token);
+            await liftHold.RefreshAsync(next, token);
             frame = next;
         }
     }
@@ -1193,11 +1264,12 @@ public sealed class CoordinateMover(TaskContext context, NavigationSession sessi
         public bool NextIsDouble(MapPosition position, MapPosition target, bool flying = false)
         {
             // Progress or a distinct location starts a new obstacle. While flying, sliding sideways
-            // along a curved cliff face can shave 10-15px off target distance without actually clearing
-            // the obstacle, so require >= 25px of real forward progress (~0.8s of open flight) to reset.
+            // along a curved cliff face can shave 10-15px off target distance without clearing it, so
+            // require >= 25px of net target progress or >= 75px displacement (a genuinely new obstacle).
             var reset = _takeoff is null || !_takeoff.SameMap(position)
                 || (flying
-                    ? _takeoff.DistanceTo(target) - position.DistanceTo(target) >= 25
+                    ? (_takeoff.DistanceTo(target) - position.DistanceTo(target) >= 25
+                        || _takeoff.DistanceTo(position) >= 75)
                     : (_takeoff.DistanceTo(position) >= 6 || _takeoff.DistanceTo(target) - position.DistanceTo(target) >= 3));
             if (reset)
                 _count = 0;
@@ -1808,6 +1880,7 @@ public sealed class CoordinateMover(TaskContext context, NavigationSession sessi
         double postTurnBestError = double.PositiveInfinity;
         GameKey? auxLiftKey = null;
         TimeSpan auxLiftUntil = TimeSpan.Zero;
+        IDisposable? auxSwitchSuspend = null;
         bool glideClimbUsed = false;
         double glideClimbStartDistance = double.PositiveInfinity;
         void LogTravelTurn(NavigationObservation result)
@@ -2005,12 +2078,18 @@ public sealed class CoordinateMover(TaskContext context, NavigationSession sessi
                 _queuedFlightLift = null;
                 try
                 {
+                    auxSwitchSuspend ??= session.SuspendAmbientInput is { } suspendAux ? await suspendAux(moveToken) : null;
                     await hold.SetAuxiliaryKeyAsync(current.Frame, queuedLift.Key, true, moveToken);
                     auxLiftKey = queuedLift.Key;
                     auxLiftUntil = context.Execution.Elapsed + queuedLift.Duration;
                     context.Log($"飞行中同步{(queuedLift.Key == GameKey.Jump ? "上升" : "下降")} {queuedLift.Duration.TotalSeconds:0.#} 秒");
                 }
-                catch (ObservationInvalidatedException) { }
+                catch (ObservationInvalidatedException)
+                {
+                    auxSwitchSuspend?.Dispose();
+                    auxSwitchSuspend = null;
+                    _queuedFlightLift = queuedLift;
+                }
             }
             while (turnWindow is null || turnAllowsCruise)
             {
@@ -2073,10 +2152,12 @@ public sealed class CoordinateMover(TaskContext context, NavigationSession sessi
                     {
                         await hold.SetAuxiliaryKeyAsync(current.Frame, activeAux, false, CancellationToken.None);
                         auxLiftKey = null;
+                        auxSwitchSuspend?.Dispose();
+                        auxSwitchSuspend = null;
                     }
                 }
                 if (stopWhenPromptVisible is not null && (!session.Mounted || session.Flying)
-                    && distance <= (session.Flying ? Math.Max(18.0, arrivalRadius + 6.0) : Math.Max(4.2, arrivalRadius + 1.5))
+                    && distance <= PromptStopRadius(arrivalRadius, session.Flying)
                     && stopWhenPromptVisible(current.Frame))
                 {
                     carryForward = false;
@@ -2143,6 +2224,7 @@ public sealed class CoordinateMover(TaskContext context, NavigationSession sessi
                             glideClimbUsed = true;
                             glideClimbStartDistance = distance;
                             await RenewAsync(current.Frame, moveToken);
+                            auxSwitchSuspend ??= session.SuspendAmbientInput is { } suspendSkim ? await suspendSkim(moveToken) : null;
                             await hold.SetAuxiliaryKeyAsync(current.Frame, GameKey.Jump, true, moveToken);
                             auxLiftKey = GameKey.Jump;
                             auxLiftUntil = context.Execution.Elapsed + TimeSpan.FromMilliseconds(1300);
@@ -2288,12 +2370,13 @@ public sealed class CoordinateMover(TaskContext context, NavigationSession sessi
                     else if (!startingFlight && auxLiftKey is null && !inPostTurnCruise
                         && distance > 65 && headingError < 18
                         && !(stopWhenPromptVisible is not null && distance < 50)
-                        && context.Execution.Elapsed - _lastFlightBoostAt >= TimeSpan.FromSeconds(3.6))
+                        && (_lastFlightBoostAt is not { } lastBoostAt || context.Execution.Elapsed - lastBoostAt >= TimeSpan.FromSeconds(3.6)))
                     {
                         // Periodic Shift flight boost along open straightaways for 1.5-2x cruise speed.
                         _lastFlightBoostAt = context.Execution.Elapsed;
                         try
                         {
+                            using var boostSwitchSuspend = session.SuspendAmbientInput is { } suspendBoost ? await suspendBoost(moveToken) : null;
                             await hold.PulseAuxiliaryAsync(current.Frame, GameKey.Sprint, TimeSpan.FromMilliseconds(160), moveToken);
                         }
                         catch (ObservationInvalidatedException) { }
@@ -2382,6 +2465,8 @@ public sealed class CoordinateMover(TaskContext context, NavigationSession sessi
                 if (!glideClimbUsed && !token.IsCancellationRequested && remainingLift > TimeSpan.FromMilliseconds(120))
                     _queuedFlightLift = (danglingAux, remainingLift);
             }
+            auxSwitchSuspend?.Dispose();
+            auxSwitchSuspend = null;
             if (canCarry)
             {
                 _carriedHold = hold;

@@ -275,7 +275,8 @@ public sealed class MapTeleporter(TaskContext context, INavigationRecognizer rec
                         context.Log("地图拖动期间观察帧到期，鼠标已松开，重新确认实际视口");
                     }
                 }, "向目标移动地图视口", token, NavigationStability.Registration);
-            var useFastSettle = context.SmoothHumanizedMode && !interruptedDrag && generation == context.Execution.Generation;
+            var useFastSettle = context.SmoothHumanizedMode && !interruptedDrag
+                && generation == context.Execution.Generation && originFailures.All(c => c == 0);
             await context.Execution.DelayAsync(TimeSpan.FromMilliseconds(useFastSettle ? 80 : 300), token);
             current = await WaitAsync(o => o.Page == NavigationPage.LocalMap && correctMap(o) && o.Registration is not null,
                 "拖动后重新定位地图", token,
@@ -343,7 +344,11 @@ public static class MapDragPlanner
         var target = transform.Unproject(x, y);
         var dx = 760 - target.X; var dy = 520 - target.Y;
         if (Math.Abs(dx) < 55 && Math.Abs(dy) < 55) return null;
-        var factor = Math.Min(1, Math.Min(1060 / Math.Max(1, Math.Abs(dx)), 650 / Math.Max(1, Math.Abs(dy))));
+        // Keep fast 1060x650 stride on the primary origin, falling back to 640x420 on alternate origins
+        // so diagonal drags never clamp all three retry origins onto the same pixel.
+        var maxX = origin == 0 ? 1060 : 640;
+        var maxY = origin == 0 ? 650 : 420;
+        var factor = Math.Min(1, Math.Min(maxX / Math.Max(1, Math.Abs(dx)), maxY / Math.Max(1, Math.Abs(dy))));
         var shiftX = (int)Math.Round(dx * factor); var shiftY = (int)Math.Round(dy * factor);
         // Translate the entire gesture inside the map interior, preserving its direction and length.
         var from = new ClientPoint(Math.Clamp(Origins[origin].X, 120 - Math.Min(0, shiftX), 1420 - Math.Max(0, shiftX)),

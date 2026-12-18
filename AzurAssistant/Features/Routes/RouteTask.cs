@@ -91,9 +91,11 @@ public sealed class RouteTask(INavigationRecognizer recognizer, RouteDefinition 
         Trace?.Break();
         var navigationContext = context;
         var hasFlyingMount = route.Points.Any(point => point.Action is { Kind: "mount", MountType: "flying" });
-        TimeSpan? groundSwitchInterval = route.CharacterSwitchEnabled == true && route.CharacterSwitchSeconds is int switchSeconds and >= 2
+        TimeSpan? groundSwitchInterval = route.CharacterSwitchEnabled == true && route.CharacterSwitchSeconds is int switchSeconds and >= 1
             ? TimeSpan.FromSeconds(switchSeconds) : null;
-        TimeSpan? flyingSwitchInterval = hasFlyingMount || route.CharacterSwitchEnabled == true
+        // Flying routes pulse 1s character switches to reset scan CD unless explicitly disabled on the route.
+        TimeSpan? flyingSwitchInterval = (hasFlyingMount && route.CharacterSwitchEnabled != false)
+            || route.CharacterSwitchEnabled == true
             ? RouteSwitchPulse.DefaultFlyingInterval : null;
         var switchGate = groundSwitchInterval is not null || flyingSwitchInterval is not null
             ? new RouteSwitchGate(context.Execution) : null;
@@ -645,7 +647,7 @@ public sealed class RouteTask(INavigationRecognizer recognizer, RouteDefinition 
                 }
                 var target = map.Position(point.X!.Value, point.Y!.Value);
                 var isEggPoint = autoPickup && PickupAllowlistCatalog.IsEggName(point.Name);
-                var isChestPoint = autoPickup && PickupAllowlistCatalog.IsChestName(point.Name);
+                var isChestPoint = autoPickup && PickupAllowlistCatalog.IsChestName(point.Name) && (pickup?.AllowsPickup("宝箱") ?? true);
                 var flowThrough = context.SmoothHumanizedMode && CanFlowIntoNext(route, i, firstMap.Id, autoPickup, session.Flying);
                 double? arrivalOverride = isEggPoint && context.SmoothHumanizedMode && !session.Mounted
                     ? 2.6

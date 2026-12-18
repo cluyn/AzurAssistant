@@ -51,6 +51,18 @@ public sealed partial class CloudGameHost
     internal Task ArmKeyWatchdogAsync(CloudKey key, TimeSpan ttl) =>
         PostToPageAsync(new { type = "assist-hold", code = key.Code, key = key.Key, keyCode = key.VirtualKey, ttl = (int)ttl.TotalMilliseconds });
 
+    /// <summary>Cancels the page watchdog for a single key without affecting other held keys. Never blocks; any thread.</summary>
+    internal void DisarmKeyWatchdog(CloudKey key)
+    {
+        if (_dispatcher is null || _core is null) return;
+        var payload = JsonSerializer.Serialize(new { type = "assist-release", code = key.Code });
+        _dispatcher.InvokeAsync(() =>
+        {
+            try { _core?.PostWebMessageAsJson(payload); }
+            catch (Exception ex) when (ex is COMException or InvalidOperationException or ArgumentException) { }
+        });
+    }
+
     /// <summary>Cancels the page watchdog (the assistant releases the keys itself). Never blocks; any thread.</summary>
     internal void DisarmKeyWatchdogs()
     {

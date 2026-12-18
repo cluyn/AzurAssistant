@@ -45,8 +45,7 @@ internal sealed class FlightTurnCalibration
         if (gain is null) return Math.Sign(error) * (retry ? 256 : 160);
         var dx = CameraSteering.MouseDelta(error, gain.Value);
         if (Count >= 2 && _suspect is null) return dx;
-        var limit = Count == 0 ? 960 : 2400;
-        return Math.Clamp(dx, -limit, limit);
+        return Math.Clamp(dx, -960, 960);
     }
 
     internal void Observe(int sent, double degrees, Action<string> log)

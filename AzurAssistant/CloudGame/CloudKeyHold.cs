@@ -128,7 +128,8 @@ internal sealed partial class CloudGameInput
             if (Key != GameKey.Forward || auxiliaryKey is not (GameKey.Sprint or GameKey.Jump or GameKey.MovementMode))
                 return;
             var ms = (int)Math.Clamp(Math.Round(duration.TotalMilliseconds), 25, 450);
-            await SetAuxiliaryKeyAsync(observation, auxiliaryKey, true, cancellation);
+            var pressed = await TrySetAuxiliaryKeyDownAsync(observation, auxiliaryKey, cancellation);
+            if (!pressed) return;
             try { await Task.Delay(ms, cancellation); }
             finally { await SetAuxiliaryKeyAsync(observation, auxiliaryKey, false, CancellationToken.None); }
         }
@@ -137,29 +138,71 @@ internal sealed partial class CloudGameInput
         {
             if (Key != GameKey.Forward || auxiliaryKey is not (GameKey.Sprint or GameKey.Jump or GameKey.MovementMode))
                 return;
-            var mapped = CloudKeyMap.For(auxiliaryKey);
             if (!down)
             {
+                var mapped = CloudKeyMap.For(auxiliaryKey);
                 bool release;
                 lock (owner._gate) release = owner._continuous == this && owner._heldKeys.Remove(auxiliaryKey);
-                if (release) await owner.Host.KeyAsync("keyUp", mapped);
+                if (release)
+                {
+                    owner.Host.DisarmKeyWatchdog(mapped);
+                    await owner.Host.KeyAsync("keyUp", mapped);
+                }
                 return;
             }
+            await TrySetAuxiliaryKeyDownAsync(observation, auxiliaryKey, cancellation);
+        }
+
+        private async Task<bool> TrySetAuxiliaryKeyDownAsync(FrameSnapshot observation, GameKey auxiliaryKey, CancellationToken cancellation)
+        {
+            var mapped = CloudKeyMap.For(auxiliaryKey);
             cancellation.ThrowIfCancellationRequested();
             token.ThrowIfCancellationRequested();
             if (!Current || !_frame.SameViewport(observation)) throw new ObservationInvalidatedException();
             owner.ValidateHoldFrame(observation);
-            Task? press = null;
             lock (owner._gate)
             {
-                if (_stopped || owner._continuous != this || owner._heldKeys.Contains(auxiliaryKey)) return;
-                owner._heldKeys.Add(auxiliaryKey);
-                press = owner.Host.KeyAsync("keyDown", mapped);
+                if (_stopped || owner._continuous != this || owner._heldKeys.Contains(auxiliaryKey)) return false;
             }
-            if (press is not null)
+            await owner.Host.ArmKeyWatchdogAsync(mapped, PageHoldWatchdog);
+            Task? press = null;
+            var registered = false;
+            lock (owner._gate)
+            {
+                if (_stopped || owner._continuous != this || owner._heldKeys.Contains(auxiliaryKey))
+                {
+                    owner.Host.DisarmKeyWatchdog(mapped);
+                    return false;
+                }
+                registered = owner._heldKeys.Add(auxiliaryKey);
+                try
+                {
+                    press = owner.Host.KeyAsync("keyDown", mapped);
+                }
+                catch
+                {
+                    owner._heldKeys.Remove(auxiliaryKey);
+                    owner.Host.DisarmKeyWatchdog(mapped);
+                    throw;
+                }
+            }
+            try
             {
                 await press;
                 owner.Host.NoteInput();
+                return true;
+            }
+            catch
+            {
+                bool rollback;
+                lock (owner._gate) rollback = registered && owner._continuous == this && owner._heldKeys.Remove(auxiliaryKey);
+                if (rollback)
+                {
+                    owner.Host.DisarmKeyWatchdog(mapped);
+                    try { await owner.Host.KeyAsync("keyUp", mapped); }
+                    catch { }
+                }
+                throw;
             }
         }
 
@@ -179,8 +222,11 @@ internal sealed partial class CloudGameInput
                     throw new InputUnavailableException("持续移动必须由同一视口的新定位帧续期。");
                 _frame = observation;
                 _renewals++;
-                // Renew the page's own watchdog too (fire and forget; a stalled UI thread is exactly what it guards).
-                _ = owner.Host.ArmKeyWatchdogAsync(CloudKeyMap.For(Key), PageHoldWatchdog);
+                // Renew the page's own watchdog for every currently held key (W plus any active auxiliary key).
+                GameKey[] heldSnapshot;
+                lock (owner._gate) heldSnapshot = owner._continuous == this ? [.. owner._heldKeys] : [Key];
+                foreach (var held in heldSnapshot)
+                    _ = owner.Host.ArmKeyWatchdogAsync(CloudKeyMap.For(held), PageHoldWatchdog);
                 return Task.CompletedTask;
             }
             catch { if (Current) owner.ReleaseAll(); throw; }

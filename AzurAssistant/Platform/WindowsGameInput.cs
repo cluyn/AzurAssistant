@@ -1206,7 +1206,7 @@ public sealed class WindowsGameInput(Func<GameWindow> findWindow) : IGameInput, 
                 owner.ValidateHoldFrame(observation);
                 if (owner._heldScans.Contains(scan)) return Task.CompletedTask;
                 if (SendInput(1, [KeyboardEvent(scan, false)], Marshal.SizeOf<Input>()) != 1)
-                    throw new InvalidOperationException("Windows拒绝同步辅助飞行按键。");
+                    throw new InputUnavailableException("Windows拒绝同步辅助飞行按键。");
                 owner._heldScans.Add(scan);
             }
             return Task.CompletedTask;
