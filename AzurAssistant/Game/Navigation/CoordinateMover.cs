@@ -180,7 +180,8 @@ public sealed class CoordinateMover(TaskContext context, NavigationSession sessi
     }
 
     public async Task<MapPosition> MoveAsync(MapPosition target, CancellationToken token, double maximumDistance = 250,
-        Action<double>? verifiedMapDistance = null, bool flowThrough = false)
+        Action<double>? verifiedMapDistance = null, bool flowThrough = false,
+        double? arrivalRadiusOverride = null, Func<FrameSnapshot, bool>? stopWhenPromptVisible = null)
     {
         var prior = _gainGeneration < 0 ? _lastVerifiedGeneration : _gainGeneration;
         while (true)
@@ -190,7 +191,8 @@ public sealed class CoordinateMover(TaskContext context, NavigationSession sessi
             session.MovementGeneration = generation;
             try
             {
-                var result = await MoveInGenerationAsync(target, token, maximumDistance, verifiedMapDistance, generation, prior != generation, flowThrough);
+                var result = await MoveInGenerationAsync(target, token, maximumDistance, verifiedMapDistance, generation,
+                    prior != generation, flowThrough, arrivalRadiusOverride, stopWhenPromptVisible);
                 await context.Execution.WaitAsync(token);
                 session.CheckMovementGeneration();
                 return result;
@@ -212,7 +214,8 @@ public sealed class CoordinateMover(TaskContext context, NavigationSession sessi
     }
 
     private async Task<MapPosition> MoveInGenerationAsync(MapPosition target, CancellationToken token, double maximumDistance,
-        Action<double>? verifiedMapDistance, int generation, bool resumed, bool flowThrough)
+        Action<double>? verifiedMapDistance, int generation, bool resumed, bool flowThrough,
+        double? arrivalRadiusOverride = null, Func<FrameSnapshot, bool>? stopWhenPromptVisible = null)
     {
         if (resumed)
         {
@@ -221,11 +224,20 @@ public sealed class CoordinateMover(TaskContext context, NavigationSession sessi
             _departure = _mapArrival = null;
             session.RestartMovementTracking();
         }
+        var arrivalRadius = arrivalRadiusOverride is { } customRadius && customRadius > 0
+            ? customRadius : session.ArrivalRadius;
+        var smoothOpenWorldGround = context.SmoothHumanizedMode && !session.Mounted && target.MapId != HomeSceneReader.MapId;
         if (_gainGeneration != generation || _gainForMount != session.Mounted || _gainForFlight != session.Flying)
         {
             ReleaseCarriedHold();
-            _turnGain = session.Flying ? session.FlightCalibration?.Gain : null;
+            _turnGain = session.Flying
+                ? session.FlightCalibration?.Gain
+                : (smoothOpenWorldGround ? session.EffectiveGroundTurnGain : null);
             _measuredFlightSpeed = null;
+        }
+        else if (smoothOpenWorldGround && _turnGain is null)
+        {
+            _turnGain = session.EffectiveGroundTurnGain;
         }
         _gainForMount = session.Mounted;
         _gainForFlight = session.Flying;
@@ -238,10 +250,17 @@ public sealed class CoordinateMover(TaskContext context, NavigationSession sessi
         MapPosition? lastRecoveryFix = null;
         int lastRecoveryGeneration = -1;
         bool NearWalkingTarget(MapPosition position) => !session.Mounted
+            && !smoothOpenWorldGround
             && session.WalkingArrivalRadius > NavigationSession.GroundArrivalRadius
-            && position.DistanceTo(target) <= session.ArrivalRadius + 14;
+            && position.DistanceTo(target) <= arrivalRadius + 14;
         MovementMode ApproachMode(MapPosition position) =>
-            NearWalkingTarget(position) || gatherAtPoint && position.DistanceTo(target) <= 16 ? MovementMode.Walk : MovementMode.Run;
+            smoothOpenWorldGround ? MovementMode.Run
+            : NearWalkingTarget(position) || gatherAtPoint && position.DistanceTo(target) <= 16 ? MovementMode.Walk : MovementMode.Run;
+        bool PromptReadyNearTarget(NavigationObservation obs) =>
+            stopWhenPromptVisible is not null && !session.Mounted
+            && obs.Position is { } p && p.SameMap(target)
+            && p.DistanceTo(target) <= Math.Max(4.2, arrivalRadius + 1.5)
+            && stopWhenPromptVisible(obs.Frame);
         ForwardMotion? motion = null;
         var continueCarried = false;
         if (_carriedHold is not null)
@@ -390,6 +409,11 @@ public sealed class CoordinateMover(TaskContext context, NavigationSession sessi
         int? measuredGeneration = null;
         async Task<NavigationObservation> SetModeAsync(MovementMode mode, CancellationToken ct)
         {
+            if (smoothOpenWorldGround)
+            {
+                // Human players stay in natural run speed in open-world routes instead of spamming Ctrl walk/run toggles.
+                return await LocateAsync("平滑步行前定位", ct);
+            }
             if (measuredGeneration != context.Execution.Generation)
             {
                 try { return await session.SetMovementModeAsync(mode, ct); }
@@ -492,7 +516,8 @@ public sealed class CoordinateMover(TaskContext context, NavigationSession sessi
                     continueCarried = false;
                     bool carriedOut;
                     (current, motion, carriedOut) = await TravelAsync(current, target, motion!, _turnGain,
-                        ApproachMode(current.Position!), obstacle, token, flowThrough: flowThrough);
+                        ApproachMode(current.Position!), obstacle, token, flowThrough: flowThrough,
+                        effectiveArrivalRadius: arrivalRadius, stopWhenPromptVisible: stopWhenPromptVisible);
                     if (carriedOut)
                     {
                         _lastVerified = current;
@@ -501,24 +526,24 @@ public sealed class CoordinateMover(TaskContext context, NavigationSession sessi
                     }
                     continue;
                 }
-                if (current.Position!.DistanceTo(target) <= session.ArrivalRadius)
+                if (current.Position!.DistanceTo(target) <= arrivalRadius || PromptReadyNearTarget(current))
                 {
-                    current = await LocateAsync("停止后确认点位", token, 350);
-                    if (current.Position!.DistanceTo(target) <= session.ArrivalRadius)
+                    current = await LocateAsync("停止后确认点位", token, context.SmoothHumanizedMode ? 120 : 350);
+                    if (current.Position!.DistanceTo(target) <= arrivalRadius || PromptReadyNearTarget(current))
                     {
                         _lastVerified = current;
                         _lastVerifiedGeneration = context.Execution.Generation;
-                        return target;
+                        return PromptReadyNearTarget(current) ? current.Position! : target;
                     }
                 }
-                if (motion is null && session.Mounted && current.FacingDegrees is { } mountedHeading)
-                    motion = new ForwardMotion(CameraSteering.Difference(mountedHeading - 90, 0), .035);
+                if (motion is null && (session.Mounted || smoothOpenWorldGround) && current.FacingDegrees is { } initialHeading)
+                    motion = new ForwardMotion(CameraSteering.Difference(initialHeading - 90, 0), session.Mounted ? .035 : .022);
                 if (motion is null)
                 {
                     current = await SetModeAsync(ApproachMode(current.Position!), token);
-                    if (measuredGeneration == context.Execution.Generation && current.FacingDegrees is { } angle)
+                    if ((measuredGeneration == context.Execution.Generation || smoothOpenWorldGround) && current.FacingDegrees is { } angle)
                     {
-                        motion = new ForwardMotion(CameraSteering.Difference(angle - 90, 0), .03);
+                        motion = new ForwardMotion(CameraSteering.Difference(angle - 90, 0), .025);
                         continue;
                     }
                     context.Log("短按W同步角色朝向，随后确认稳定箭头方向");
@@ -527,7 +552,7 @@ public sealed class CoordinateMover(TaskContext context, NavigationSession sessi
                 }
                 var bearing = CameraSteering.Bearing(current.Position, target);
                 var error = CameraSteering.Difference(bearing, motion.Heading);
-                if (NeedsCourseCorrection(error, current.Position!.DistanceTo(target), 12, session.ArrivalRadius))
+                if (NeedsCourseCorrection(error, current.Position!.DistanceTo(target), 12, arrivalRadius))
                 {
                     var turnMode = ApproachMode(current.Position!);
                     current = await SetModeAsync(turnMode, token);
@@ -540,7 +565,7 @@ public sealed class CoordinateMover(TaskContext context, NavigationSession sessi
                     bearing = CameraSteering.Bearing(current.Position!, target);
                     error = CameraSteering.Difference(bearing, before);
                     motion = motion with { Heading = before };
-                    if (!NeedsCourseCorrection(error, current.Position!.DistanceTo(target), 12, session.ArrivalRadius)) continue;
+                    if (!NeedsCourseCorrection(error, current.Position!.DistanceTo(target), 12, arrivalRadius)) continue;
                     if (++turns > 32) throw new WaypointStuckException("分段转向仍未对准目标，已停止。");
                     var turnError = homeTurnRecoveries > 0 && !session.Mounted ? Math.Clamp(error, -55, 55) : error;
                     if (calibration?.Gain is { } learned) _turnGain = learned;
@@ -559,7 +584,7 @@ public sealed class CoordinateMover(TaskContext context, NavigationSession sessi
                             if (generation != context.Execution.Generation) throw new ObservationInvalidatedException();
                             await context.Input.MovePointerRelativeSmoothAsync(current.Frame, dx, 0, TimeSpan.Zero, token);
                             sent = dx;
-                            await context.Execution.DelayAsync(TimeSpan.FromMilliseconds(55), token);
+                            await context.Execution.DelayAsync(TimeSpan.FromMilliseconds(45), token);
                             current = await LocateAsync("转向期间更新定位", token);
                             if (generation != context.Execution.Generation) throw new ObservationInvalidatedException();
                         }
@@ -597,7 +622,7 @@ public sealed class CoordinateMover(TaskContext context, NavigationSession sessi
                                 {
                                     turnSwitchSuspend?.Dispose();
                                     turnSwitchSuspend = null;
-                                });
+                                }, effectiveArrivalRadius: arrivalRadius);
                         }
                         finally
                         {
@@ -638,6 +663,55 @@ public sealed class CoordinateMover(TaskContext context, NavigationSession sessi
                         }
                         if (turn.Follow || turn.CanCruiseCorrect) { turns = 0; retryCalibration = false; }
                     }
+                    else if (smoothOpenWorldGround && _turnGain is not null)
+                    {
+                        // Fluid turn-into-walk: camera is already aimed using known sensitivity, so transition directly into continuous W.
+                        turnSwitchSuspend?.Dispose();
+                        turnSwitchSuspend = null;
+                        if (generation != context.Execution.Generation) throw new ObservationInvalidatedException();
+                        var distAfterTurn = current.Position!.DistanceTo(target);
+                        if (distAfterTurn <= arrivalRadius || PromptReadyNearTarget(current)) continue;
+                        motion = motion with { Heading = bearing };
+                        if (distAfterTurn > 5.5)
+                        {
+                            bool carriedOut;
+                            (current, motion, carriedOut) = await TravelAsync(current, target, motion, _turnGain, MovementMode.Run, obstacle, token,
+                                flowThrough: flowThrough, effectiveArrivalRadius: arrivalRadius, stopWhenPromptVisible: stopWhenPromptVisible,
+                                groundTurnGrace: true);
+                            if (carriedOut)
+                            {
+                                _lastVerified = current;
+                                _lastVerifiedGeneration = context.Execution.Generation;
+                                return target;
+                            }
+                            if (current.FacingDegrees is { } afterWalkFacing)
+                            {
+                                var actualHeading = CameraSteering.Difference(afterWalkFacing - 90, 0);
+                                var postErr = Math.Abs(CameraSteering.Difference(CameraSteering.Bearing(current.Position!, target), actualHeading));
+                                if (postErr > 52 && current.Position!.DistanceTo(target) > arrivalRadius + 2)
+                                {
+                                    // Seeded gain disagreed significantly with ground sensitivity; clear once so next turn calibrates cleanly.
+                                    _turnGain = null;
+                                    session.GroundTurnGain = null;
+                                }
+                            }
+                            turns = 0;
+                            retryCalibration = false;
+                            continue;
+                        }
+                        // Close-in (<= 5.5px): take a single gentle fluid step directly toward the aimed camera heading.
+                        var closeDuration = (int)Math.Clamp((distAfterTurn - Math.Min(1.5, arrivalRadius * 0.5)) / Math.Max(0.024, motion.PixelsPerMillisecond), 75, 190);
+                        var closeFrame = await session.ShortStepFrameAsync(current, token);
+                        await context.Input.HoldKeyAsync(closeFrame, GameKey.Forward, TimeSpan.FromMilliseconds(closeDuration), token);
+                        await context.Execution.DelayAsync(TimeSpan.FromMilliseconds(95), token);
+                        current = await LocateAsync("近点转身短步定位", token, 100);
+                        if (generation != context.Execution.Generation) throw new ObservationInvalidatedException();
+                        if (current.FacingDegrees is { } closeFacing)
+                            motion = motion with { Heading = CameraSteering.Difference(closeFacing - 90, 0) };
+                        turns = 0;
+                        retryCalibration = false;
+                        continue;
+                    }
                     else
                     {
                         try
@@ -664,7 +738,7 @@ public sealed class CoordinateMover(TaskContext context, NavigationSession sessi
                             continue;
                         }
                     }
-                    if (current.Position!.DistanceTo(target) <= session.ArrivalRadius) continue;
+                    if (current.Position!.DistanceTo(target) <= arrivalRadius) continue;
                     var change = CameraSteering.Difference(turnHeading, before);
                     var expected = _turnGain * dx;
                     if (expected is { } planned)
@@ -678,8 +752,9 @@ public sealed class CoordinateMover(TaskContext context, NavigationSession sessi
                     if (!CameraSteering.ReliableGain(change, measured, expected) || _turnGain is { } prior && Math.Sign(prior) != Math.Sign(measured))
                     {
                         _turnGain = null;
+                        if (!session.Mounted) session.GroundTurnGain = null;
                         var remainingError = CameraSteering.Difference(CameraSteering.Bearing(current.Position, target), motion.Heading);
-                        if (!NeedsCourseCorrection(remainingError, current.Position.DistanceTo(target), 12, session.ArrivalRadius))
+                        if (!NeedsCourseCorrection(remainingError, current.Position.DistanceTo(target), 12, arrivalRadius))
                         {
                             retryCalibration = false;
                             continue;
@@ -704,6 +779,8 @@ public sealed class CoordinateMover(TaskContext context, NavigationSession sessi
                         // Long turns give a more precise gain than a small probe on a quantized arrow.
                         var weight = Math.Abs(change) >= 30 ? .75 : .5;
                         _turnGain = _turnGain is { } previous ? previous + weight * (measured - previous) : measured;
+                        if (!session.Mounted && _turnGain is { } validGround && Math.Abs(validGround) is >= 0.03 and <= 0.35)
+                            session.GroundTurnGain = validGround;
                         retryCalibration = false;
                     }
                     continue;
@@ -711,29 +788,30 @@ public sealed class CoordinateMover(TaskContext context, NavigationSession sessi
                 turns = stalledCalibrationSteps = 0; retryCalibration = false;
                 var mode = ApproachMode(current.Position!);
                 current = await SetModeAsync(mode, token);
+                var shortStepLimit = smoothOpenWorldGround ? 5.5 : 14.0;
                 if (measuredGeneration == context.Execution.Generation ||
-                    (!session.Mounted && current.Position!.DistanceTo(target) <= 14))
+                    (!session.Mounted && current.Position!.DistanceTo(target) <= shortStepLimit))
                 {
                     var origin = current.Position!;
                     var distance = origin.DistanceTo(target);
-                    if (distance <= session.ArrivalRadius) continue;
+                    if (distance <= arrivalRadius || PromptReadyNearTarget(current)) continue;
                     var heading = current.FacingDegrees is { } arrow ? CameraSteering.Difference(arrow - 90, 0) : motion.Heading;
-                    if (NeedsCourseCorrection(CameraSteering.Difference(CameraSteering.Bearing(origin, target), heading), distance, 15, session.ArrivalRadius))
+                    if (NeedsCourseCorrection(CameraSteering.Difference(CameraSteering.Bearing(origin, target), heading), distance, 15, arrivalRadius))
                     {
                         motion = motion with { Heading = heading };
                         continue;
                     }
-                    var estimatedSpeed = mode == MovementMode.Walk ? Math.Clamp(motion.PixelsPerMillisecond, .009, .035) : Math.Max(.06, motion.PixelsPerMillisecond);
+                    var estimatedSpeed = mode == MovementMode.Walk ? Math.Clamp(motion.PixelsPerMillisecond, .009, .035) : Math.Max(smoothOpenWorldGround ? .024 : .06, motion.PixelsPerMillisecond);
                     var duration = NearWalkingTarget(origin)
-                        ? (int)Math.Clamp((distance - session.ArrivalRadius) / estimatedSpeed, 45, 100)
-                        : (int)Math.Clamp((distance - 3) / estimatedSpeed, mode == MovementMode.Walk ? 120 : 45, 180);
+                        ? (int)Math.Clamp((distance - arrivalRadius) / estimatedSpeed, 45, 100)
+                        : (int)Math.Clamp((distance - Math.Min(2.0, arrivalRadius * 0.6)) / estimatedSpeed, mode == MovementMode.Walk ? 120 : 55, 180);
                     var inputFrame = await session.ShortStepFrameAsync(current, token);
                     await context.Input.HoldKeyAsync(inputFrame, GameKey.Forward, TimeSpan.FromMilliseconds(duration), token);
-                    await context.Execution.DelayAsync(TimeSpan.FromMilliseconds(150), token);
-                    current = await LocateAsync("短步后核对实际位移", token, 160);
+                    await context.Execution.DelayAsync(TimeSpan.FromMilliseconds(smoothOpenWorldGround ? 95 : 150), token);
+                    current = await LocateAsync("短步后核对实际位移", token, smoothOpenWorldGround ? 100 : 160);
                     if (context.Execution.Generation != generation) throw new ObservationInvalidatedException();
                     var remaining = current.Position!.DistanceTo(target);
-                    if (remaining <= session.ArrivalRadius) continue;
+                    if (remaining <= arrivalRadius || PromptReadyNearTarget(current)) continue;
                     if (remaining >= distance - .6)
                     {
                         if (++shortStepsWithoutProgress >= 2)
@@ -751,7 +829,8 @@ public sealed class CoordinateMover(TaskContext context, NavigationSession sessi
                 else
                 {
                     bool carriedOut;
-                    (current, motion, carriedOut) = await TravelAsync(current, target, motion, _turnGain, mode, obstacle, token, flowThrough: flowThrough);
+                    (current, motion, carriedOut) = await TravelAsync(current, target, motion, _turnGain, mode, obstacle, token,
+                        flowThrough: flowThrough, effectiveArrivalRadius: arrivalRadius, stopWhenPromptVisible: stopWhenPromptVisible);
                     if (carriedOut)
                     {
                         _lastVerified = current;
@@ -1056,23 +1135,35 @@ public sealed class CoordinateMover(TaskContext context, NavigationSession sessi
         flying ? arrivalRadius + (double.IsFinite(speed) ? Math.Clamp(speed * 0.25, 6, 18) : 6) : arrivalRadius + 6;
 
     internal static (bool ShouldSteer, bool ShouldBreak, int DeltaX) EvaluateFlightCruiseSteering(
-        double errorDegrees, double arrowErrorDegrees, double distance, double arrivalRadius, double? turnGain, int consecutiveSteers)
+        double errorDegrees, double arrowErrorDegrees, double distance, double arrivalRadius, double? turnGain, int divergingSteers)
     {
         if (!double.IsFinite(errorDegrees) || !double.IsFinite(distance))
             return (false, true, 0);
         var absErr = Math.Abs(errorDegrees);
-        if (!NeedsCourseCorrection(errorDegrees, distance, 4, arrivalRadius))
+        // Human-like deadband (6.5 deg): fly straight without constant zig-zag corrections.
+        if (!NeedsCourseCorrection(errorDegrees, distance, 6.5, arrivalRadius))
             return (false, false, 0);
         if (turnGain is not { } g || !double.IsFinite(g) || Math.Abs(g) is < 0.03 or > 2.0)
             return (false, NeedsCourseCorrection(errorDegrees, distance, 12, arrivalRadius), 0);
-        if (absErr > 55 || !double.IsFinite(arrowErrorDegrees) || Math.Abs(arrowErrorDegrees) > 60 || consecutiveSteers >= 4)
+        if (absErr > 52 || !double.IsFinite(arrowErrorDegrees) || Math.Abs(arrowErrorDegrees) > 58 || divergingSteers >= 3)
             return (false, true, 0);
-        if (absErr >= 4 && absErr <= 55)
+        if (absErr >= 6.5 && absErr <= 52)
         {
-            var dx = Math.Clamp((int)Math.Round(Math.Clamp(errorDegrees, -28, 28) / g * 0.55), -180, 180);
+            // Gentle 0.45 damping avoids mount turn-inertia overshoot and left-right oscillation.
+            var dx = Math.Clamp((int)Math.Round(Math.Clamp(errorDegrees, -24, 24) / g * 0.45), -135, 135);
             return dx != 0 ? (true, false, dx) : (false, false, 0);
         }
         return (false, false, 0);
+    }
+
+    internal static double BlendCruiseError(double trackError, double? arrowSignedError, double travelledPixels)
+    {
+        if (arrowSignedError is not { } arrow || !double.IsFinite(arrow))
+            return trackError;
+        if (!double.IsFinite(trackError) || travelledPixels < 14.0)
+            return arrow;
+        // Anchor on the steady arrow heading while blending long-baseline track to cancel crosswind/drift.
+        return 0.65 * arrow + 0.35 * trackError;
     }
 
     private MountHud? _mountHud;
@@ -1565,8 +1656,11 @@ public sealed class CoordinateMover(TaskContext context, NavigationSession sessi
     private async Task<(NavigationObservation Current, ForwardMotion Motion, bool CarriedForward)> TravelAsync(
         NavigationObservation current, MapPosition target, ForwardMotion motion, double? gain, MovementMode mode,
         ObstacleAttempts obstacle, CancellationToken token, FlightTurnWindow? turnWindow = null, bool flowThrough = false,
-        Action? releaseTurnSwitchSuspend = null)
+        Action? releaseTurnSwitchSuspend = null, double? effectiveArrivalRadius = null,
+        Func<FrameSnapshot, bool>? stopWhenPromptVisible = null, bool groundTurnGrace = false)
     {
+        var arrivalRadius = effectiveArrivalRadius is { } r && r > 0 ? r : session.ArrivalRadius;
+        var smoothOpenWorldGround = context.SmoothHumanizedMode && !session.Mounted && target.MapId != HomeSceneReader.MapId;
         var generation = context.Execution.Generation;
         var adoptingCarried = context.SmoothHumanizedMode && turnWindow is null
             && _carriedHold is not null && _carriedHoldGeneration == generation;
@@ -1593,7 +1687,9 @@ public sealed class CoordinateMover(TaskContext context, NavigationSession sessi
         var lastTurn = adoptingCarried ? _carriedLastTurn : current.Frame.SystemTimestamp;
         (int Dx, double Heading)? pendingTurn = null;
         int pendingFlightDirection = 0;
-        int flightSteerCount = 0;
+        int divergingFlightSteers = 0;
+        double lastFlightSteerAbsError = double.PositiveInfinity;
+        var groundTurnGraceUntil = groundTurnGrace ? current.Frame.SystemTimestamp + TimeSpan.FromMilliseconds(480) : TimeSpan.MinValue;
         bool startingFlight = session.Flying && !adoptingCarried;
         bool inPostTurnCruise = false;
         int postTurnSteersLeft = 0;
@@ -1851,16 +1947,20 @@ public sealed class CoordinateMover(TaskContext context, NavigationSession sessi
                     carryForward = true;
                     break;
                 }
-                if (distance <= session.ArrivalRadius) break;
+                if (distance <= arrivalRadius) break;
+                if (stopWhenPromptVisible is not null && !session.Mounted
+                    && distance <= Math.Max(4.2, arrivalRadius + 1.5)
+                    && stopWhenPromptVisible(current.Frame))
+                    break;
                 if (session.Flying && !(context.SmoothHumanizedMode && flowThrough)
-                    && !NearFlightTarget(previous.Position!.DistanceTo(target), session.ArrivalRadius, speed)
-                    && NearFlightTarget(distance, session.ArrivalRadius, speed)) break;
+                    && !NearFlightTarget(previous.Position!.DistanceTo(target), arrivalRadius, speed)
+                    && NearFlightTarget(distance, arrivalRadius, speed)) break;
                 if (current.Frame.Id != lastObservation.Id)
                 {
                     pendingFlightDirection = 0;
                     var fallbackHeading = current.FacingDegrees is not null ? headingError :
                         Math.Abs(CameraSteering.Difference(CameraSteering.Bearing(current.Position, target), motion.Heading));
-                    if (NeedsCourseCorrection(fallbackHeading, distance, session.Flying ? 12 : 40, session.ArrivalRadius)) break;
+                    if (NeedsCourseCorrection(fallbackHeading, distance, session.Flying ? 12 : 45, arrivalRadius)) break;
                     await RenewAsync(lastObservation, moveToken);
                     previous = current;
                     continue;
@@ -1936,18 +2036,27 @@ public sealed class CoordinateMover(TaskContext context, NavigationSession sessi
                 }
                 // Release once for the final walking approach; normal observation never lifts and presses W again.
                 var observationLag = Math.Max(0, NavigationSession.Age(current.Frame).TotalSeconds);
-                if (!session.Flying && !(context.SmoothHumanizedMode && flowThrough)
-                    && distance <= (mode == MovementMode.Run ? Math.Max(12, speed * (.25 + observationLag))
-                    : Math.Max(2.5, speed * (.12 + observationLag)))) break;
+                if (!session.Flying && !(context.SmoothHumanizedMode && flowThrough))
+                {
+                    var releaseDistance = smoothOpenWorldGround
+                        ? Math.Clamp(Math.Max(arrivalRadius + 0.6, speed * (0.14 + observationLag)), 2.2, 7.5)
+                        : (mode == MovementMode.Run ? Math.Max(12, speed * (.25 + observationLag))
+                            : Math.Max(2.5, speed * (.12 + observationLag)));
+                    if (distance <= releaseDistance) break;
+                }
                 await RenewAsync(current.Frame, moveToken);
-                var error = CameraSteering.Difference(CameraSteering.Bearing(current.Position, target), motion.Heading);
+                var bearingToTarget = CameraSteering.Bearing(current.Position, target);
+                var error = CameraSteering.Difference(bearingToTarget, motion.Heading);
+                double? arrowSignedError = current.FacingDegrees is { } curFacing
+                    ? CameraSteering.Difference(bearingToTarget, curFacing - 90)
+                    : null;
                 if (context.SmoothHumanizedMode && session.Flying)
                 {
                     // P1-1: Moderate-turn waypoint handoff (25..55 deg) transient single-frame arrow miss grace (<=120ms, no steering while missing).
                     if (adoptingCarried && !handoffArrowGraceUsed && current.FacingDegrees is null
                         && handoffInitialError is >= 25 and <= 55
                         && distance < previous.Position!.DistanceTo(target)
-                        && distance > Math.Max(60, session.ArrivalRadius * 2)
+                        && distance > Math.Max(60, arrivalRadius * 2)
                         && NavigationSession.Fresh(current.Frame)
                         && session.HasTravelHud(current.Frame)
                         && generation == context.Execution.Generation
@@ -1957,9 +2066,10 @@ public sealed class CoordinateMover(TaskContext context, NavigationSession sessi
                         previous = current;
                         continue;
                     }
+                    var cruiseError = BlendCruiseError(error, arrowSignedError, travelled);
                     if (inPostTurnCruise)
                     {
-                        var postErr = double.IsFinite(headingError) ? headingError : Math.Abs(error);
+                        var postErr = double.IsFinite(headingError) ? headingError : Math.Abs(cruiseError);
                         if (postErr <= 8)
                         {
                             inPostTurnCruise = false;
@@ -1976,58 +2086,83 @@ public sealed class CoordinateMover(TaskContext context, NavigationSession sessi
                             postTurnBestError = postErr;
                         }
                     }
-                    if (Math.Abs(error) < 6) flightSteerCount = 0;
+                    var absCruiseErr = Math.Abs(cruiseError);
+                    if (absCruiseErr < 6.5)
+                    {
+                        divergingFlightSteers = 0;
+                        lastFlightSteerAbsError = double.PositiveInfinity;
+                    }
                     var effectiveGain = gain ?? session.FlightCalibration?.Gain;
                     var (shouldSteer, shouldBreak, dx) = EvaluateFlightCruiseSteering(
-                        error, headingError, distance, session.ArrivalRadius, effectiveGain, flightSteerCount);
+                        cruiseError, headingError, distance, arrivalRadius, effectiveGain, divergingFlightSteers);
                     if (inPostTurnCruise && !shouldBreak && shouldSteer)
                     {
                         if (postTurnSteersLeft <= 0) { shouldSteer = false; }
-                        else { dx = Math.Clamp(dx, -140, 140); }
+                        else { dx = Math.Clamp(dx, -135, 135); }
                     }
                     if (shouldBreak)
                     {
-                        context.Log($"飞行直线纠偏：航向偏差 {error:F2}°，箭头偏差 {headingError:F1}°，位移 {travelled:F2}px，距目标 {distance:F1}px");
+                        context.Log($"飞行直线纠偏：航向偏差 {cruiseError:F2}°，箭头偏差 {headingError:F1}°，位移 {travelled:F2}px，距目标 {distance:F1}px");
                         break;
                     }
-                    var minSteerInterval = TimeSpan.FromMilliseconds(inPostTurnCruise ? 200 : 180);
+                    var minSteerInterval = TimeSpan.FromMilliseconds(inPostTurnCruise ? 240 : 340);
                     if (shouldSteer && current.Frame.SystemTimestamp - lastTurn >= minSteerInterval)
                     {
-                        var sweepDuration = TimeSpan.FromMilliseconds(Math.Clamp(Math.Abs(dx) * 0.65, 45, 130));
-                        context.Log($"飞行巡航微调：鼠标 dx={dx}，航向偏差 {error:F1}°，距目标 {distance:F1}px");
+                        if (double.IsFinite(lastFlightSteerAbsError) && absCruiseErr >= lastFlightSteerAbsError - 1.5)
+                            divergingFlightSteers++;
+                        else
+                            divergingFlightSteers = 0;
+                        lastFlightSteerAbsError = absCruiseErr;
+                        var sweepDuration = TimeSpan.FromMilliseconds(Math.Clamp(Math.Abs(dx) * 0.9, 65, 165));
+                        context.Log($"飞行巡航微调：鼠标 dx={dx}，航向偏差 {cruiseError:F1}°，距目标 {distance:F1}px");
                         await context.Input.MovePointerRelativeSmoothAsync(current.Frame, dx, 0, sweepDuration, moveToken);
                         inputAt = lastTurn = current.Frame.SystemTimestamp + NavigationSession.Age(current.Frame);
                         checkpoint = current;
-                        flightSteerCount++;
                         if (inPostTurnCruise) postTurnSteersLeft--;
                         pendingFlightDirection = 0;
                     }
                 }
-                else if (session.Flying ? FlightTrackNeedsCorrection(error, headingError, distance, session.ArrivalRadius,
-                    newDisplacement, ref pendingFlightDirection) : NeedsCourseCorrection(error, distance, 40, session.ArrivalRadius))
+                else if (session.Flying)
                 {
-                    if (session.Flying)
-                        context.Log($"飞行直线纠偏：航向偏差 {error:F2}°，箭头偏差 {headingError:F1}°，位移 {travelled:F2}px，距目标 {distance:F1}px");
-                    break;
-                }
-                var groundSteerCooldown = TimeSpan.FromMilliseconds(context.SmoothHumanizedMode ? 220 : 400);
-                if (!session.Flying && pendingTurn is null && current.FacingDegrees is { } facing && gain is { } response
-                    && NeedsCourseCorrection(error, distance, 5, session.ArrivalRadius)
-                    && current.Frame.SystemTimestamp - lastTurn >= groundSteerCooldown)
-                {
-                    var dx = Math.Clamp((int)Math.Round(Math.Clamp(error, -15, 15) / response * .5), -120, 120);
-                    if (dx != 0)
+                    if (FlightTrackNeedsCorrection(error, headingError, distance, arrivalRadius,
+                        newDisplacement, ref pendingFlightDirection))
                     {
-                        var before = CameraSteering.Difference(facing - 90, 0);
-                        context.Log($"行进微调：鼠标 dx={dx}，转前 {before:F1}°");
-                        if (context.SmoothHumanizedMode)
-                            await context.Input.MovePointerRelativeSmoothAsync(current.Frame, dx, 0,
-                                TimeSpan.FromMilliseconds(Math.Clamp(Math.Abs(dx) * 0.7, 35, 95)), moveToken);
-                        else
-                            await context.Input.MovePointerRelativeAsync(current.Frame, dx, 0, moveToken);
-                        inputAt = lastTurn = current.Frame.SystemTimestamp + NavigationSession.Age(current.Frame);
-                        pendingTurn = (dx, before);
-                        checkpoint = current;
+                        context.Log($"飞行直线纠偏：航向偏差 {error:F2}°，箭头偏差 {headingError:F1}°，位移 {travelled:F2}px，距目标 {distance:F1}px");
+                        break;
+                    }
+                }
+                else
+                {
+                    var groundError = smoothOpenWorldGround && arrowSignedError is { } signedGround
+                        ? signedGround : error;
+                    var inTurnGrace = smoothOpenWorldGround && current.Frame.SystemTimestamp < groundTurnGraceUntil;
+                    var breakAngle = smoothOpenWorldGround ? 62 : 40;
+                    if (!inTurnGrace && NeedsCourseCorrection(groundError, distance, breakAngle, arrivalRadius))
+                        break;
+                    var groundSteerCooldown = TimeSpan.FromMilliseconds(smoothOpenWorldGround ? 230 : 400);
+                    var groundGain = gain ?? (smoothOpenWorldGround ? session.EffectiveGroundTurnGain : null);
+                    if (!inTurnGrace && (smoothOpenWorldGround || pendingTurn is null)
+                        && current.FacingDegrees is { } facing && groundGain is { } response
+                        && NeedsCourseCorrection(groundError, distance, smoothOpenWorldGround ? 6.5 : 5, arrivalRadius)
+                        && current.Frame.SystemTimestamp - lastTurn >= groundSteerCooldown)
+                    {
+                        var clampedErr = smoothOpenWorldGround ? Math.Clamp(groundError, -32, 32) : Math.Clamp(groundError, -15, 15);
+                        var damping = smoothOpenWorldGround ? 0.60 : 0.50;
+                        var maxDx = smoothOpenWorldGround ? 220 : 120;
+                        var dx = Math.Clamp((int)Math.Round(clampedErr / response * damping), -maxDx, maxDx);
+                        if (dx != 0)
+                        {
+                            var before = CameraSteering.Difference(facing - 90, 0);
+                            context.Log($"行进微调：鼠标 dx={dx}，转前 {before:F1}°");
+                            if (context.SmoothHumanizedMode)
+                                await context.Input.MovePointerRelativeSmoothAsync(current.Frame, dx, 0,
+                                    TimeSpan.FromMilliseconds(Math.Clamp(Math.Abs(dx) * 0.75, 45, 130)), moveToken);
+                            else
+                                await context.Input.MovePointerRelativeAsync(current.Frame, dx, 0, moveToken);
+                            inputAt = lastTurn = current.Frame.SystemTimestamp + NavigationSession.Age(current.Frame);
+                            pendingTurn = (dx, before);
+                            checkpoint = current;
+                        }
                     }
                 }
                 if (current.Frame.SystemTimestamp - loggedAt >= TimeSpan.FromSeconds(1))

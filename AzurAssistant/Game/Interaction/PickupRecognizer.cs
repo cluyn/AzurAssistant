@@ -10,6 +10,7 @@ public enum PickupKind { Gather, Mining, Logging }
 public sealed record PickupItem(ClientPoint Icon, string Name, int VisibleRows, PickupKind Kind = PickupKind.Gather)
 {
     public bool IsMysteryEgg => Kind == PickupKind.Gather && Name == EggPickupReward.ItemName;
+    public bool IsEgg => Kind == PickupKind.Gather && PickupAllowlistCatalog.IsEggName(Name);
     public string Key => $"{Kind}:{Name}:{VisibleRows}:{Icon.Y / 10}";
 }
 public enum PickupBlockReason { None, Excluded, Unrecognized }
@@ -30,6 +31,7 @@ public interface IPickupRecognizer : IPickupSelection
 {
     (int Selected, int[] Alternatives)? ReadRows(FrameSnapshot frame) => null;
     bool IsPromptVisible(FrameSnapshot frame);
+    bool IsInteractKeyVisible(FrameSnapshot frame) => IsPromptVisible(frame);
     bool IsToolActive(FrameSnapshot frame, PickupKind kind) => false;
     bool AllowsPickup(string name) => true;
     Task<PickupObservation> ReadAsync(FrameSnapshot frame, CancellationToken token, bool verifyAbsence = false);
@@ -60,18 +62,28 @@ public sealed class PickupRecognizer : IPickupRecognizer
 
     public bool AllowsPickup(string name) =>
         PickupAllowlistCatalog.Default.Allows(name, _preferences?.Invoke() ?? PickupPreferences.AllEnabled);
-    private (ClientPoint Center, PickupKind Kind)? Collectible(FrameSnapshot frame, PixelRegion row)
+    private (ClientPoint Center, PickupKind Kind)? Collectible(FrameSnapshot frame, PixelRegion row, bool allowSoftGather = false)
     {
         var gather = _assets.Find(frame, "pickup-icon", row);
         var mining = _assets.Version != "1.1" ? _assets.Find(frame, "mining-icon", row) : null;
         var logging = _assets.Version != "1.1" ? _assets.Find(frame, "logging-icon", row) : null;
-        return (gather, mining, logging) switch
+        var strict = (gather, mining, logging) switch
         {
             ({ } icon, null, null) => (icon.Center, PickupKind.Gather),
             (null, { } icon, null) => (icon.Center, PickupKind.Mining),
             (null, null, { } icon) => (icon.Center, PickupKind.Logging),
-            _ => null
+            _ => ((ClientPoint Center, PickupKind Kind)?)null
         };
+        if (strict is not null || !allowSoftGather) return strict;
+        // Bright foliage or dimmed dormant rows can reduce pickup-icon score slightly below 0.85.
+        // Accept a soft gather match only when talk/weave/tool icons are clearly absent.
+        if (_assets.MatchScore(frame, "talk-icon", row) >= 0.75) return null;
+        if (_assets.HasAdditionalHud && _assets.MatchScore(frame, "weave-interaction-icon", row) >= 0.75) return null;
+        if (_assets.Version != "1.1"
+            && (_assets.MatchScore(frame, "mining-icon", row) >= 0.75 || _assets.MatchScore(frame, "logging-icon", row) >= 0.75))
+            return null;
+        var softGather = _assets.FindWithThreshold(frame, "pickup-icon", 0.73, row);
+        return softGather is not null ? (softGather.Center, PickupKind.Gather) : null;
     }
 
     // Dormant rows are indented. Their icons only authorize scrolling; F always requires a fresh selected row.
@@ -85,16 +97,19 @@ public sealed class PickupRecognizer : IPickupRecognizer
             if (index == selected) continue;
             var y = key.Center.Y + (index - selected) * _assets.RowSpacing;
             var region = new PixelRegion(_assets.IconSearchX, y - _assets.RowHeight / 2, _assets.IconSearchWidth + 16, _assets.RowHeight);
-            if (Collectible(frame, region) is not null) alternatives.Add(index);
+            if (Collectible(frame, region, allowSoftGather: true) is not null) alternatives.Add(index);
         }
         return (selected, alternatives.ToArray());
     }
+
+    public bool IsInteractKeyVisible(FrameSnapshot frame) =>
+        frame.Width == _assets.Width && frame.Height == _assets.Height && _assets.FindInteractKey(frame) is not null;
 
     public bool IsPromptVisible(FrameSnapshot frame)
     {
         if (frame.Width != _assets.Width || frame.Height != _assets.Height || _assets.FindInteractKey(frame) is not { } key) return false;
         var row = new PixelRegion(_assets.IconSearchX, key.Center.Y - _assets.RowHeight / 2, _assets.IconSearchWidth, _assets.RowHeight);
-        return _assets.Find(frame, "talk-icon", row) is null && Collectible(frame, row) is not null;
+        return _assets.Find(frame, "talk-icon", row) is null && Collectible(frame, row, allowSoftGather: true) is not null;
     }
     public async Task<PickupObservation> ReadAsync(FrameSnapshot frame, CancellationToken token, bool verifyAbsence = false)
     {
@@ -106,7 +121,7 @@ public sealed class PickupRecognizer : IPickupRecognizer
         var row = new PixelRegion(_assets.IconSearchX, key.Center.Y - _assets.RowHeight / 2, _assets.IconSearchWidth, _assets.RowHeight);
         if (_assets.Find(frame, "talk-icon", row) is not null) return new(BlockReason: PickupBlockReason.Excluded);
         var otherIcon = _assets.HasAdditionalHud ? _assets.Find(frame, "weave-interaction-icon", row)?.Center : null;
-        var collectible = otherIcon is null ? Collectible(frame, row) : null;
+        var collectible = otherIcon is null ? Collectible(frame, row, allowSoftGather: true) : null;
         var center = collectible?.Center ?? otherIcon;
         if (center is not { } icon || Math.Abs(icon.Y - key.Center.Y) > _assets.MaxRowDistance)
             return new(BlockReason: PickupBlockReason.Unrecognized);
@@ -115,27 +130,41 @@ public sealed class PickupRecognizer : IPickupRecognizer
         var nameRegion = new PixelRegion(icon.X + _assets.NameOffsetX,
             icon.Y - _assets.RowHeight / 2, _assets.NameWidth, _assets.RowHeight);
         var text = await _ocr.ReadAsync(frame, token, nameRegion, 2);
-        var name = ReadName(text, .70);
-        if (_assets.HasAdditionalHud && CompactNameRegion(frame, nameRegion) is { } compact
+        var name = ReadName(text, .70, AllowsPickup);
+        var compact = _assets.HasAdditionalHud ? CompactNameRegion(frame, nameRegion) : null;
+        if (compact is { } compactArea
             && (name.Length == 0 || name.Any(character => !char.IsLetterOrDigit(character))
-                || text.Any(line => line.X + line.Width > compact.X + compact.Width)))
+                || text.Any(line => line.X + line.Width > compactArea.X + compactArea.Width)))
         {
             // The selected label can end well before the scenery showing through its translucent row.
-            var shortText = await _ocr.ReadAsync(frame, token, compact, 2);
-            var shortName = ReadName(shortText, .85);
+            var shortText = await _ocr.ReadAsync(frame, token, compactArea, 2);
+            var shortName = ReadName(shortText, .72, AllowsPickup);
             if (shortName.Length > 0) { name = shortName; text = shortText; }
+        }
+        if (name.Length == 0 && collectible is not null)
+        {
+            // Low-contrast translucent row fallback: retry once with local contrast enhancement.
+            var contrastText = await _ocr.ReadAsync(frame, token, compact ?? nameRegion, 2, OcrPreprocessing.LocalContrast);
+            var contrastName = ReadName(contrastText, .66, AllowsPickup);
+            if (contrastName.Length > 0 && AllowsPickup(contrastName))
+            {
+                name = contrastName;
+                text = contrastText;
+            }
         }
         if (!name.Any(char.IsLetterOrDigit)) return new(BlockReason: PickupBlockReason.Unrecognized);
         if (collectible is null || !AllowsPickup(name)) return new(BlockReason: PickupBlockReason.Excluded);
-        if (HasTrailingGlyph(frame, nameRegion, name, text)) return new(BlockReason: PickupBlockReason.Unrecognized);
+        var canonical = PickupAllowlistCatalog.Default.CanonicalName(name);
+        if (!PickupAllowlistCatalog.IsEggName(canonical) && HasTrailingGlyph(frame, nameRegion, name, text))
+            return new(BlockReason: PickupBlockReason.Unrecognized);
         var count = 0;
         for (var i = 0; i < _assets.MaxVisibleRows; i++)
         {
             token.ThrowIfCancellationRequested();
             if (Collectible(frame, new(_assets.IconSearchX,
-                _assets.FirstRowY + i * _assets.RowSpacing - _assets.RowHeight / 2, _assets.IconSearchWidth, _assets.RowHeight)) is not null) count++;
+                _assets.FirstRowY + i * _assets.RowSpacing - _assets.RowHeight / 2, _assets.IconSearchWidth, _assets.RowHeight), allowSoftGather: true) is not null) count++;
         }
-        return new(new(icon, PickupAllowlistCatalog.Default.CanonicalName(name), Math.Max(1, count), collectible.Value.Kind));
+        return new(new(icon, canonical, Math.Max(1, count), collectible.Value.Kind));
     }
 
     public bool ReconfirmsSelection(FrameSnapshot previous, FrameSnapshot current, PickupItem item)
@@ -144,8 +173,9 @@ public sealed class PickupRecognizer : IPickupRecognizer
             || _assets.FindInteractKey(current) is not { } key)
             return false;
         var row = new PixelRegion(_assets.IconSearchX, key.Center.Y - _assets.RowHeight / 2, _assets.IconSearchWidth, _assets.RowHeight);
-        if (_assets.Find(current, "talk-icon", row) is not null || Collectible(current, row) is not { } selected
-            || selected.Kind != item.Kind || selected.Center != item.Icon) return false;
+        if (_assets.Find(current, "talk-icon", row) is not null || Collectible(current, row, allowSoftGather: true) is not { } selected
+            || selected.Kind != item.Kind
+            || Math.Abs(selected.Center.X - item.Icon.X) > 2 || Math.Abs(selected.Center.Y - item.Icon.Y) > 2) return false;
         if (item.Kind != PickupKind.Gather) return true;
         var left = item.Icon.X + _assets.NameOffsetX;
         var width = Math.Min(_assets.NameWidth, Math.Max(48, item.Name.Length * 24 + 20));
@@ -218,9 +248,28 @@ public sealed class PickupRecognizer : IPickupRecognizer
         return columns >= 6 && strokes >= 36 && System.Numerics.BitOperations.PopCount((uint)occupiedRows) >= 8;
     }
 
-    private static string ReadName(IReadOnlyList<TextRegion> text, double minimumConfidence) =>
-        text.Count == 0 || text.Any(t => t.Confidence < minimumConfidence) ? "" :
-        string.Concat(text.OrderBy(t => t.Y).ThenBy(t => t.X).Select(t => string.Concat(t.Text.Where(c => !char.IsWhiteSpace(c)))));
+    internal static string ReadName(IReadOnlyList<TextRegion> text, double minimumConfidence, Func<string, bool>? allows = null)
+    {
+        if (text.Count == 0) return "";
+        if (!text.Any(t => t.Confidence < minimumConfidence))
+            return string.Concat(text.OrderBy(t => t.Y).ThenBy(t => t.X).Select(t => string.Concat(t.Text.Where(c => !char.IsWhiteSpace(c)))));
+        // Ignore low-confidence punctuation/scenery fragments if the primary text boxes read cleanly.
+        var core = text.Where(t => t.Text.Any(char.IsLetterOrDigit) && t.Confidence >= minimumConfidence - 0.02)
+            .OrderBy(t => t.Y).ThenBy(t => t.X).ToArray();
+        if (core.Length > 0)
+        {
+            var joined = string.Concat(core.Select(t => string.Concat(t.Text.Where(c => !char.IsWhiteSpace(c)))));
+            if (allows is null || allows(joined)) return joined;
+        }
+        // Mild confidence rescue (0.60+) strictly when OCR already resolves to an allowed egg/gather item.
+        if (allows is not null)
+        {
+            var rescued = string.Concat(text.Where(t => t.Text.Any(char.IsLetterOrDigit) && t.Confidence >= 0.60)
+                .OrderBy(t => t.Y).ThenBy(t => t.X).Select(t => string.Concat(t.Text.Where(c => !char.IsWhiteSpace(c)))));
+            if (rescued.Length > 0 && allows(rescued)) return rescued;
+        }
+        return "";
+    }
 
     private static PixelRegion? CompactNameRegion(FrameSnapshot frame, PixelRegion area)
     {

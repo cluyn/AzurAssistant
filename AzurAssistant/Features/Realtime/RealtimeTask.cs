@@ -237,8 +237,8 @@ public sealed class RealtimeTask(IRealtimeRecognizer recognizer, bool skipDialog
                     {
                         await context.Input.PressKeyAsync(frame, GameKey.Interact, token);
                         context.Log(pickup.Kind == PickupKind.Gather ? $"拾取：{pickup.Name}" : pickup.Name);
-                        if (pickup.IsMysteryEgg)
-                            await EggPickupReward.DismissAsync(context, frame, recognizer, token);
+                        if (pickup.IsEgg)
+                            await EggPickupReward.DismissAsync(context, frame, recognizer, token, expectShowcase: pickup.IsMysteryEgg);
                         else if (pickup.Kind != PickupKind.Gather)
                         {
                             var finished = await ToolActivity.WaitAsync(context, frame, pickup.Kind, recognizer.IsToolActive, token);

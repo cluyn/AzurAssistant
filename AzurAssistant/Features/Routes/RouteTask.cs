@@ -1,7 +1,9 @@
+using System.IO;
 using AzurAssistant.Contracts;
 using AzurAssistant.Game.Navigation;
 using AzurAssistant.Game.Interaction;
 using AzurAssistant.Runtime;
+using AzurAssistant.Vision;
 
 namespace AzurAssistant.Features.Routes;
 
@@ -124,6 +126,9 @@ public sealed class RouteTask(INavigationRecognizer recognizer, RouteDefinition 
         {
             if (autoPickup && pickup is null) throw new NavigationException("自动拾取能力未装配，路线未启动。");
             var collector = autoPickup ? new NavigationPickup(context, pickup!) : null;
+            var hasEggWaypoints = autoPickup && route.Points.Any(p => IsCoordinateWaypoint(p) && PickupAllowlistCatalog.IsEggName(p.Name));
+            var eggMarkerAsset = Path.Combine(AppContext.BaseDirectory, "assets", "route-actions", "marker-egg.png");
+            using var eggLocator = hasEggWaypoints && File.Exists(eggMarkerAsset) ? new WorldMarkerReader(eggs: true, kibo: false) : null;
             var pairedKibo = route.MarkKibo == true && !StopOnSpecialKibo;
             using var markers = route.MarkEggs == true || pairedKibo
                 ? new RouteMarkers(route.MarkEggs == true, pairedKibo, logDirectory,
@@ -132,6 +137,7 @@ public sealed class RouteTask(INavigationRecognizer recognizer, RouteDefinition 
             var riding = new RouteMount(context, session);
             var activeMapId = firstMap.Id;
             var checkInitialRiding = true;
+            var lastPointWasUncollectedEgg = false;
             MapPosition? finalArrival = null;
             RouteAction? activeMount = null;
             TimeSpan liftApplied = TimeSpan.Zero;
@@ -417,8 +423,13 @@ public sealed class RouteTask(INavigationRecognizer recognizer, RouteDefinition 
                 if (point.Action?.Kind is "attack" or RouteDefinition.HeavyAttackAction or "switch" or "skill")
                 {
                     using var suspended = await SuspendSwitchAsync(token);
+                    var isAttack = point.Action.Kind is "attack" or RouteDefinition.HeavyAttackAction;
+                    var nextIsMount = i + 1 < route.Points.Count && route.Points[i + 1].Action?.Kind == "mount";
                     var preSettle = TimeSpan.FromMilliseconds(context.SmoothHumanizedMode ? 120 : 500);
-                    var postSettle = TimeSpan.FromMilliseconds(context.SmoothHumanizedMode ? 180 : 500);
+                    // Allow attack recovery to finish before opening the mount wheel so post-attack mount doesn't stall for 8s.
+                    var postSettle = TimeSpan.FromMilliseconds(context.SmoothHumanizedMode
+                        ? (isAttack ? (nextIsMount ? 460 : 260) : 180)
+                        : 500);
                     await context.Execution.DelayAsync(preSettle, token);
                     var world = await session.WaitAsync(o => o.Page == NavigationPage.World, "角色操作前确认大世界",
                         token, stableMilliseconds: 0, requestFreshFrame: true, observe: session.WorldPageReader);
@@ -450,6 +461,20 @@ public sealed class RouteTask(INavigationRecognizer recognizer, RouteDefinition 
                         await context.Input.HoldCurrentMouseAsync(world.Frame, duration, token);
                     }
                     await context.Execution.DelayAsync(postSettle, token);
+                    if (isAttack && lastPointWasUncollectedEgg && autoPickup && collector is not null && pickup is not null)
+                    {
+                        try
+                        {
+                            using var checkBudget = context.Execution.CreateDeadline(token);
+                            checkBudget.CancelAfter(TimeSpan.FromMilliseconds(650));
+                            var afterAttack = await context.Frames.ReadForInputCheckAsync(System.Diagnostics.Stopwatch.GetElapsedTime(0), checkBudget.Token);
+                            if (afterAttack is not null && pickup.IsPromptVisible(afterAttack))
+                                await collector.CollectDetailedAsync(token, expectEgg: true);
+                        }
+                        catch (OperationCanceledException) when (!token.IsCancellationRequested) { }
+                        catch (NavigationException) { }
+                    }
+                    lastPointWasUncollectedEgg = false;
                     mover = null;
                     finalArrival = null;
                     return;
@@ -496,8 +521,14 @@ public sealed class RouteTask(INavigationRecognizer recognizer, RouteDefinition 
                             return;
                         }
                     }
-                    else await riding.ExecuteAsync(action, activeMapId, token, prepared,
-                        mountSelected: mountSelected, selected: () => mountSelected = true);
+                    else
+                    {
+                        var nextIsGather = action.Kind == "dismount" && autoPickup
+                            && i + 1 < route.Points.Count && IsCoordinateWaypoint(route.Points[i + 1]);
+                        await riding.ExecuteAsync(action, activeMapId, token, prepared,
+                            mountSelected: mountSelected, selected: () => mountSelected = true, settleForPickup: nextIsGather);
+                    }
+                    lastPointWasUncollectedEgg = false;
                     if (action.Kind == "mount") activeMount = action;
                     if (action.Kind == "dismount") activeMount = null;
                     mover = null;
@@ -559,7 +590,11 @@ public sealed class RouteTask(INavigationRecognizer recognizer, RouteDefinition 
                     deadline.CancelAfter(expires - elapsed);
                 }
                 var target = map.Position(point.X!.Value, point.Y!.Value);
+                var isEggPoint = autoPickup && PickupAllowlistCatalog.IsEggName(point.Name);
                 var flowThrough = context.SmoothHumanizedMode && CanFlowIntoNext(route, i, firstMap.Id, autoPickup);
+                double? arrivalOverride = isEggPoint && context.SmoothHumanizedMode && !session.Mounted ? 2.6 : null;
+                Func<FrameSnapshot, bool>? promptStop = isEggPoint && pickup is not null ? pickup.IsPromptVisible : null;
+                lastPointWasUncollectedEgg = false;
                 while (true)
                 {
                     var generation = context.Execution.Generation;
@@ -578,7 +613,8 @@ public sealed class RouteTask(INavigationRecognizer recognizer, RouteDefinition 
                         }
                         if (markers is not null) session.ObserveRouteWorld = markers.Observe;
                         finalArrival = await mover!.MoveAsync(target, deadline.Token, maximumDistance: double.PositiveInfinity,
-                            verifiedMapDistance: VerifiedMapProgress, flowThrough: flowThrough);
+                            verifiedMapDistance: VerifiedMapProgress, flowThrough: flowThrough,
+                            arrivalRadiusOverride: arrivalOverride, stopWhenPromptVisible: promptStop);
                     }
                     catch (RouteMarkerFound found)
                     {
@@ -624,12 +660,22 @@ public sealed class RouteTask(INavigationRecognizer recognizer, RouteDefinition 
                         session.ObserveRouteWorld = null;
                         if (kiboMonitor is not null) kiboMonitor.NavigationCapturesMap = false;
                     }
-                    if (collector is null) break;
+                    if (collector is null || session.Flying) break;
                     try
                     {
                         if (context.Execution.Generation != generation) continue;
                         using var suspended = await SuspendSwitchAsync(deadline.Token);
-                        if (await collector.CollectAsync(deadline.Token))
+                        var summary = await collector.CollectDetailedAsync(deadline.Token, expectEgg: isEggPoint);
+                        if (isEggPoint && summary.EggsCollected == 0 && !session.Mounted && context.SmoothHumanizedMode)
+                        {
+                            var extra = await TryEggVisualApproachAsync(point, collector, eggLocator, deadline.Token);
+                            summary = new(summary.ToolUsed || extra.ToolUsed,
+                                summary.PickedCount + extra.PickedCount,
+                                summary.EggsCollected + extra.EggsCollected);
+                        }
+                        if (isEggPoint && summary.EggsCollected == 0)
+                            lastPointWasUncollectedEgg = true;
+                        if (summary.ToolUsed)
                             finalArrival = await mover.ConfirmAfterToolAsync(target, deadline.Token);
                         break;
                     }
@@ -645,6 +691,122 @@ public sealed class RouteTask(INavigationRecognizer recognizer, RouteDefinition 
                     mover?.ReleaseCarriedHold();
                     if (finalArrival is not null) await mover!.ConfirmArrivalAsync(finalArrival, token);
                 }
+            }
+
+            async Task<CollectSummary> TryEggVisualApproachAsync(RoutePoint eggPoint, NavigationPickup navCollector,
+                WorldMarkerReader? locator, CancellationToken ct)
+            {
+                var toolUsed = false;
+                var picked = 0;
+                var eggs = 0;
+                using var eggBudget = context.Execution.CreateDeadline(ct);
+                eggBudget.CancelAfter(TimeSpan.FromSeconds(4.2));
+                var budgetToken = eggBudget.Token;
+
+                async Task<FrameSnapshot?> FreshWorldFrameAsync()
+                {
+                    using var readCts = CancellationTokenSource.CreateLinkedTokenSource(budgetToken);
+                    readCts.CancelAfter(TimeSpan.FromMilliseconds(750));
+                    try
+                    {
+                        var f = await context.Frames.ReadForInputCheckAsync(System.Diagnostics.Stopwatch.GetElapsedTime(0), readCts.Token);
+                        return f is not null && NavigationSession.Fresh(f) && context.Execution.IsObservationCurrent(f) ? f : null;
+                    }
+                    catch (OperationCanceledException) when (!ct.IsCancellationRequested) { return null; }
+                }
+
+                async Task<bool> CollectIfPromptAsync(FrameSnapshot f)
+                {
+                    if (!pickup!.IsPromptVisible(f)) return false;
+                    var got = await navCollector.CollectDetailedAsync(budgetToken, expectEgg: true);
+                    toolUsed |= got.ToolUsed;
+                    picked += got.PickedCount;
+                    eggs += got.EggsCollected;
+                    return eggs > 0;
+                }
+
+                async Task<bool> HomeOntoEggMarkersAsync(int maxSteps)
+                {
+                    if (locator is null) return false;
+                    for (var step = 0; step < maxSteps; step++)
+                    {
+                        budgetToken.ThrowIfCancellationRequested();
+                        var frame = await FreshWorldFrameAsync();
+                        if (frame is null) return false;
+                        if (await CollectIfPromptAsync(frame)) return true;
+                        var marker = PickClosestEggMarker(locator.LocateEggs(frame));
+                        if (marker is null) return false;
+                        var dx = ComputeEggCameraDelta(marker.Value.X);
+                        context.Log($"视野内检测到蛋标记 ({marker.Value.X},{marker.Value.Y})，平滑靠近采蛋（第 {step + 1}/{maxSteps} 步）");
+                        if (dx != 0)
+                        {
+                            var sweepMs = Math.Clamp(Math.Abs(dx) * 0.55, 70, 180);
+                            await context.Input.MovePointerRelativeSmoothAsync(frame, dx, 0, TimeSpan.FromMilliseconds(sweepMs), budgetToken);
+                            await context.Execution.DelayAsync(TimeSpan.FromMilliseconds(60), budgetToken);
+                            frame = await FreshWorldFrameAsync();
+                            if (frame is null) return false;
+                            if (await CollectIfPromptAsync(frame)) return true;
+                        }
+                        var stepMs = marker.Value.Y < 460 ? 270 : 210;
+                        await context.Input.HoldKeyAsync(frame, GameKey.Forward, TimeSpan.FromMilliseconds(stepMs), budgetToken);
+                        await context.Execution.DelayAsync(TimeSpan.FromMilliseconds(110), budgetToken);
+                        frame = await FreshWorldFrameAsync();
+                        if (frame is not null && await CollectIfPromptAsync(frame)) return true;
+                    }
+                    return false;
+                }
+
+                try
+                {
+                    if (await HomeOntoEggMarkersAsync(3))
+                        return new(toolUsed, picked, eggs);
+
+                    var turnedTowardRecord = false;
+                    if (eggPoint.FacingDegrees is { } recordedFacing && session.EffectiveGroundTurnGain is { } gain)
+                    {
+                        try
+                        {
+                            var pose = await session.WaitAsync(o => o.Page == NavigationPage.World && o.FacingDegrees is not null,
+                                "蛋点核对朝向", budgetToken, 1.1, 0, minimapOnly: true, observationOnly: true);
+                            var facingDiff = CameraSteering.Difference(recordedFacing - 90, pose.FacingDegrees!.Value - 90);
+                            if (Math.Abs(facingDiff) >= 35)
+                            {
+                                var dx = CameraSteering.MouseDelta(facingDiff, gain);
+                                var turnFrame = await FreshWorldFrameAsync();
+                                if (turnFrame is not null && dx != 0)
+                                {
+                                    await context.Input.MovePointerRelativeSmoothAsync(turnFrame, dx, 0, TimeSpan.Zero, budgetToken);
+                                    turnedTowardRecord = true;
+                                    await context.Execution.DelayAsync(TimeSpan.FromMilliseconds(95), budgetToken);
+                                    var afterTurn = await FreshWorldFrameAsync();
+                                    if (afterTurn is not null && await CollectIfPromptAsync(afterTurn))
+                                        return new(toolUsed, picked, eggs);
+                                    if (await HomeOntoEggMarkersAsync(2))
+                                        return new(toolUsed, picked, eggs);
+                                }
+                            }
+                        }
+                        catch (NavigationWaitTimeoutException) { }
+                    }
+
+                    // Final single gentle step if we aligned toward the recorded egg direction and still saw no prompt.
+                    if (turnedTowardRecord)
+                    {
+                        var nudgeFrame = await FreshWorldFrameAsync();
+                        if (nudgeFrame is not null && !pickup!.IsPromptVisible(nudgeFrame))
+                        {
+                            await context.Input.HoldKeyAsync(nudgeFrame, GameKey.Forward, TimeSpan.FromMilliseconds(180), budgetToken);
+                            await context.Execution.DelayAsync(TimeSpan.FromMilliseconds(120), budgetToken);
+                            var afterNudge = await FreshWorldFrameAsync();
+                            if (afterNudge is not null)
+                                await CollectIfPromptAsync(afterNudge);
+                        }
+                    }
+                }
+                catch (OperationCanceledException) when (!ct.IsCancellationRequested) { }
+                catch (NavigationException) { }
+                catch (InputUnavailableException) { }
+                return new(toolUsed, picked, eggs);
             }
 
         }
@@ -699,6 +861,29 @@ public sealed class RouteTask(INavigationRecognizer recognizer, RouteDefinition 
             catch (Exception ex) when (ex is System.IO.IOException or UnauthorizedAccessException)
             { navigationContext.Log("特殊奇波的现场截图保存失败：" + ex.Message); }
         }
+    }
+
+    internal static ClientPoint? PickClosestEggMarker(IReadOnlyList<ClientPoint> eggs)
+    {
+        if (eggs is null || eggs.Count == 0) return null;
+        ClientPoint? best = null;
+        var bestDist = double.PositiveInfinity;
+        foreach (var pt in eggs)
+        {
+            // Ignore HUD borders and the top-left minimap corner.
+            if (pt.X is < 180 or > 1740 || pt.Y is < 110 or > 960) continue;
+            if (pt.X < 360 && pt.Y < 360) continue;
+            var dist = double.Hypot(pt.X - 960.0, pt.Y - 560.0);
+            if (dist < bestDist) { bestDist = dist; best = pt; }
+        }
+        return best;
+    }
+
+    internal static int ComputeEggCameraDelta(int markerX)
+    {
+        var offsetX = markerX - 960;
+        if (Math.Abs(offsetX) <= 75) return 0;
+        return Math.Clamp((int)Math.Round(offsetX * 0.52), -420, 420);
     }
 
     internal static RouteMarkerFound? ReactToMarker(RouteMarkerFound found, TaskContext context,

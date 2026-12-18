@@ -172,6 +172,19 @@ internal sealed class InteractionAssets
         var match = OpenCvTemplateMatcher.Match(frame, template, region ?? asset.Search, allowInvertedContrast);
         return match.Score >= asset.Threshold ? match : null;
     }
+
+    public TemplateMatch? FindWithThreshold(FrameSnapshot frame, string id, double threshold, PixelRegion? region = null)
+    {
+        if (!_templates.TryGetValue(id, out var entry)) return null;
+        var match = OpenCvTemplateMatcher.Match(frame, entry.Template, region ?? entry.Asset.Search);
+        return match.Score >= threshold ? match : null;
+    }
+
+    public double MatchScore(FrameSnapshot frame, string id, PixelRegion? region = null)
+    {
+        if (!_templates.TryGetValue(id, out var entry)) return 0;
+        return OpenCvTemplateMatcher.Match(frame, entry.Template, region ?? entry.Asset.Search).Score;
+    }
     public sealed record Asset(string Id, string File, string Sha256, PixelRegion Search,
         double Threshold = OpenCvTemplateMatcher.DefaultUiThreshold);
 }

@@ -20,7 +20,7 @@ internal sealed class RouteMount(TaskContext context, NavigationSession session)
     }
 
     public async Task ExecuteAsync(RouteAction action, string map, CancellationToken token, NavigationObservation? prepared = null,
-        Action<TimeSpan>? liftProgress = null, bool mountSelected = false, Action? selected = null)
+        Action<TimeSpan>? liftProgress = null, bool mountSelected = false, Action? selected = null, bool settleForPickup = false)
     {
         var smooth = context.SmoothHumanizedMode;
         var world = prepared ?? await session.PrepareRouteAsync(token, map);
@@ -31,10 +31,10 @@ internal sealed class RouteMount(TaskContext context, NavigationSession session)
         var ct = budget.Token;
         if (action.Kind == "dismount")
         {
-            await DismountAsync(world, ct);
+            await DismountAsync(world, ct, settleForPickup: settleForPickup);
             return;
         }
-        if (action.Kind == "mount") await context.Execution.DelayAsync(smooth ? TimeSpan.FromMilliseconds(150) : TransitionDelay, ct);
+        if (action.Kind == "mount") await context.Execution.DelayAsync(smooth ? TimeSpan.FromMilliseconds(180) : TransitionDelay, ct);
         var frame = (await session.WorldForInputAsync(world.Frame, ct)).Frame;
         if (action.Kind == "mount")
         {
@@ -47,8 +47,10 @@ internal sealed class RouteMount(TaskContext context, NavigationSession session)
             }
             if (mountSelected && !OnFoot(frame)) throw new NavigationException("未确认上次选定的坐骑或步行状态。");
             if (Riding(frame)) throw new NavigationException("角色已处于骑乘状态，请从步行状态执行骑乘步骤。");
-            using (var hold = await context.Input.BeginKeyHoldAsync(frame, GameKey.Mount, ct))
+            async Task SelectMountSlotAsync(FrameSnapshot baseFrame)
             {
+                var currentFrame = baseFrame;
+                using var hold = await context.Input.BeginKeyHoldAsync(currentFrame, GameKey.Mount, ct);
                 var start = context.Execution.Elapsed;
                 var minHold = smooth ? TimeSpan.FromMilliseconds(220) : TimeSpan.FromSeconds(2);
                 var requiredWheelFrames = smooth ? 2 : 1;
@@ -56,8 +58,8 @@ internal sealed class RouteMount(TaskContext context, NavigationSession session)
                 TemplateMatch? wheel;
                 do
                 {
-                    frame = await RenewAsync(hold, frame, ct);
-                    wheel = _hud.MatchWheel(frame);
+                    currentFrame = await RenewAsync(hold, currentFrame, ct);
+                    wheel = _hud.MatchWheel(currentFrame);
                     wheelFrames = wheel is not null ? wheelFrames + 1 : 0;
                 } while (context.Execution.Elapsed - start < minHold || wheel is null || wheelFrames < requiredWheelFrames);
                 var angle = (action.Slot!.Value - 1) * Math.PI / 4;
@@ -66,12 +68,40 @@ internal sealed class RouteMount(TaskContext context, NavigationSession session)
                 var point = new ClientPoint(
                     wheel.Center.X + (int)Math.Round(235 * Math.Sin(angle)),
                     centerY - (int)Math.Round(235 * Math.Cos(angle)));
-                await context.Input.ClickAsync(frame, point, ct);
+                await context.Input.ClickAsync(currentFrame, point, ct);
                 selected?.Invoke();
             }
+
+            await SelectMountSlotAsync(frame);
             await context.Execution.DelayAsync(smooth ? TimeSpan.FromMilliseconds(320) : TransitionDelay, ct);
+            if (smooth)
+            {
+                // Attack recovery can swallow the first wheel summon; detect still-on-foot quickly and retry once instead of waiting 8s.
+                try
+                {
+                    await session.WaitAsync(o => o.Page == NavigationPage.World && IsExpectedMount(o.Frame),
+                        "确认骑乘及坐骑类型", ct, 2.2, 120, NavigationStability.Page, observationOnly: true);
+                    session.SetMount(true, flying);
+                    return;
+                }
+                catch (NavigationWaitTimeoutException)
+                {
+                    var retryWorld = await session.WorldForInputAsync(frame, ct);
+                    if (IsExpectedMount(retryWorld.Frame))
+                    {
+                        session.SetMount(true, flying);
+                        return;
+                    }
+                    if (OnFoot(retryWorld.Frame))
+                    {
+                        context.Log("上坐骑未立即生效（可能仍在普攻后摇），快速重呼一次坐骑轮盘");
+                        await SelectMountSlotAsync(retryWorld.Frame);
+                        await context.Execution.DelayAsync(TimeSpan.FromMilliseconds(320), ct);
+                    }
+                }
+            }
             await session.WaitAsync(o => o.Page == NavigationPage.World && IsExpectedMount(o.Frame),
-                "确认骑乘及坐骑类型", ct, smooth ? 8 : 7, smooth ? 120 : 200, NavigationStability.Page, observationOnly: true);
+                "确认骑乘及坐骑类型", ct, smooth ? 6 : 7, smooth ? 120 : 200, NavigationStability.Page, observationOnly: true);
             session.SetMount(true, flying);
         }
         else
@@ -94,7 +124,7 @@ internal sealed class RouteMount(TaskContext context, NavigationSession session)
         }
     }
 
-    internal async Task DismountAsync(NavigationObservation world, CancellationToken token)
+    internal async Task DismountAsync(NavigationObservation world, CancellationToken token, bool settleForPickup = false)
     {
         var smooth = context.SmoothHumanizedMode;
         await context.Execution.DelayAsync(smooth ? TimeSpan.FromMilliseconds(150) : TransitionDelay, token);
@@ -106,10 +136,12 @@ internal sealed class RouteMount(TaskContext context, NavigationSession session)
             return;
         }
         await context.Input.PressKeyAsync(frame, GameKey.Mount, token);
-        await context.Execution.DelayAsync(smooth ? TimeSpan.FromMilliseconds(300) : TransitionDelay, token);
+        await context.Execution.DelayAsync(smooth ? TimeSpan.FromMilliseconds(320) : TransitionDelay, token);
         await session.WaitAsync(o => o.Page == NavigationPage.World && OnFoot(o.Frame),
             "确认结束骑乘", token, smooth ? 8 : 7, smooth ? 120 : 200, NavigationStability.Page, observationOnly: true);
         session.SetMount(false);
+        if (smooth && settleForPickup)
+            await context.Execution.DelayAsync(TimeSpan.FromMilliseconds(240), token);
     }
 
     private async Task<FrameSnapshot> RenewAsync(IContinuousKeyHold hold, FrameSnapshot previous, CancellationToken token)

@@ -12,35 +12,41 @@ internal static class EggPickupReward
 
     internal static async Task<EggPickupPage> ReadAsync(PpOcrReader ocr, FrameSnapshot frame, CancellationToken token)
     {
-        async Task<string> Text(PixelRegion region)
+        async Task<string> Text(PixelRegion region, double minConfidence = .76)
         {
             var lines = await ocr.ReadAsync(frame, token, region, 2);
-            return lines.Count == 1 && lines[0].Confidence >= .80
+            return lines.Count == 1 && lines[0].Confidence >= minConfidence
                 ? string.Concat(lines[0].Text.Where(c => !char.IsWhiteSpace(c))) : "";
         }
 
-        var title = await Text(new(840, 235, 240, 92));
+        var title = await Text(new(840, 235, 240, 92), .72);
         if (title.TrimEnd('!', '！') != "获得") return EggPickupPage.Unknown;
-        var name = await Text(new(814, 700, 292, 66));
+        var name = await Text(new(814, 700, 292, 66), .72);
         if (name.Length > 1 && name.EndsWith('蛋')) return EggPickupPage.Showcase;
-        var prompt = await Text(new(772, 985, 376, 70));
-        return prompt == "点击界面任意处关闭" ? EggPickupPage.Showcase : EggPickupPage.Unknown;
+        var prompt = await Text(new(772, 985, 376, 70), .72);
+        return prompt is "点击界面任意处关闭" or "点击空白处关闭" or "点击任意位置关闭"
+            ? EggPickupPage.Showcase : EggPickupPage.Unknown;
     }
 
-    internal static async Task DismissAsync(TaskContext context, FrameSnapshot input, IPickupSelection reader, CancellationToken token)
+    internal static async Task DismissAsync(TaskContext context, FrameSnapshot input, IPickupSelection reader, CancellationToken token,
+        bool expectShowcase = true)
     {
         var after = input.SystemTimestamp;
         var clicks = 0;
         var allowClickAt = TimeSpan.Zero;
         var sawShowcase = false;
         TimeSpan? worldSince = null;
+        var smooth = context.SmoothHumanizedMode;
+        var pollDelay = TimeSpan.FromMilliseconds(smooth ? 85 : 120);
+        var returnSettle = TimeSpan.FromMilliseconds(smooth ? 450 : 1000);
+        var noShowcaseTimeout = TimeSpan.FromMilliseconds(expectShowcase ? (smooth ? 2400 : 5000) : 1300);
         using var deadline = context.Execution.CreateDeadline(token);
         deadline.CancelAfter(TimeSpan.FromSeconds(12));
         try
         {
             while (true)
             {
-                await context.Execution.DelayAsync(TimeSpan.FromMilliseconds(120), deadline.Token);
+                await context.Execution.DelayAsync(pollDelay, deadline.Token);
                 var frame = await context.Frames.ReadForInputCheckAsync(after, deadline.Token);
                 if (frame is null || frame.SystemTimestamp <= after) continue;
                 if (frame.SystemTimestamp - after > TimeSpan.FromMilliseconds(600)) worldSince = null;
@@ -52,7 +58,7 @@ internal static class EggPickupReward
                 if (page == EggPickupPage.World)
                 {
                     worldSince ??= after;
-                    if (after - worldSince >= TimeSpan.FromSeconds(sawShowcase ? 1 : 5)) return;
+                    if (after - worldSince >= (sawShowcase ? returnSettle : noShowcaseTimeout)) return;
                     continue;
                 }
                 worldSince = null;
@@ -62,7 +68,7 @@ internal static class EggPickupReward
                 catch (ObservationInvalidatedException) { continue; }
                 clicks++;
                 context.Log("点击空白处关闭蛋的获得页面");
-                allowClickAt = context.Execution.Elapsed + TimeSpan.FromMilliseconds(750);
+                allowClickAt = context.Execution.Elapsed + TimeSpan.FromMilliseconds(smooth ? 550 : 750);
                 after = Stopwatch.GetElapsedTime(0);
             }
         }

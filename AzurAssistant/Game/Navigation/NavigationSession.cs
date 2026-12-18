@@ -17,6 +17,9 @@ public sealed partial class NavigationSession(TaskContext context, INavigationRe
     internal bool Flying { get; private set; }
     internal string? RouteStep { get; set; }
     internal FlightTurnCalibration? FlightCalibration { get; init; }
+    /// <summary>Session-persistent on-foot camera gain (degrees per mouse unit), reused across dismounts to avoid repeated 64px probes.</summary>
+    internal double? GroundTurnGain { get; set; }
+    internal double? EffectiveGroundTurnGain => GroundTurnGain ?? FlightCalibration?.Gain;
     internal Task<NavigationObservation> WorldPageReader(FrameSnapshot frame, CancellationToken token) => recognizer.ObserveWorldPageAsync(frame, token);
     internal Func<CancellationToken, ValueTask<IDisposable>>? SuspendAmbientInput { get; init; }
     internal Task<NavigationObservation> FlightHudReader(FrameSnapshot frame, CancellationToken token) => recognizer.ObserveFlightHudAsync(frame, token);

@@ -39,6 +39,14 @@ internal sealed class WorldMarkerReader : IDisposable
     }
     public unsafe (int Eggs, int Kibo) Count(FrameSnapshot frame)
     {
+        var (eggs, kibos) = Locate(frame);
+        return (eggs.Count, kibos.Count);
+    }
+
+    public IReadOnlyList<ClientPoint> LocateEggs(FrameSnapshot frame) => Locate(frame).Eggs;
+
+    public unsafe (IReadOnlyList<ClientPoint> Eggs, IReadOnlyList<ClientPoint> Kibo) Locate(FrameSnapshot frame)
+    {
         fixed (byte* pixels = frame.Pixels.Span)
         {
             using var raw = Mat.FromPixelData(frame.Height, frame.Width, MatType.CV_8UC4, (nint)pixels);
@@ -65,7 +73,9 @@ internal sealed class WorldMarkerReader : IDisposable
                 CountOne(_egg, eggCenters);
                 CountOne(_kibo, kiboCenters);
                 CountOne(_kiboCores, kiboCenters, core: true);
-                return (eggCenters.Count, kiboCenters.Count);
+                return (
+                    eggCenters.Select(p => new ClientPoint(p.X, p.Y)).ToArray(),
+                    kiboCenters.Select(p => new ClientPoint(p.X, p.Y)).ToArray());
 
                 void CountOne((Mat Full, Mat Half)[] samples, List<Point> centers, bool core = false)
                 {

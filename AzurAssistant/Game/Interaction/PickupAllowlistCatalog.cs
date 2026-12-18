@@ -49,10 +49,37 @@ public sealed class PickupAllowlistCatalog
 
     private sealed record CatalogData(int SchemaVersion, Dictionary<string, string[]> Categories, Dictionary<string, string> Aliases);
 
+    public static bool IsEggName(string? name)
+    {
+        if (string.IsNullOrWhiteSpace(name)) return false;
+        var clean = CleanEggPunctuation(name);
+        if (clean.Length < 2) return false;
+        if (clean == EggPickupReward.ItemName) return true;
+        if (clean.EndsWith('蛋') && clean.All(c => char.IsLetterOrDigit(c) || c is '·' or '-' or '（' or '）' or '(' or ')'))
+            return true;
+        return IsNearMysteryEgg(clean);
+    }
+
+    private static string CleanEggPunctuation(string name) =>
+        name.Trim().TrimEnd('?', '？', '!', '！', '.', '。', '…');
+
+    private static bool IsNearMysteryEgg(string clean)
+    {
+        const string target = EggPickupReward.ItemName;
+        if (clean.Length != target.Length) return false;
+        var diffs = 0;
+        for (var i = 0; i < target.Length; i++)
+            if (clean[i] != target[i] && ++diffs > 1) return false;
+        return diffs <= 1 && (clean[^1] == '蛋' || clean.StartsWith("神秘", StringComparison.Ordinal));
+    }
+
     public string CanonicalName(string name)
     {
-        if (_names.Contains(EggPickupReward.ItemName) && name.AsSpan().TrimEnd("?？").SequenceEqual(EggPickupReward.ItemName))
+        var trimmedEgg = CleanEggPunctuation(name);
+        if (_names.Contains(EggPickupReward.ItemName) && (trimmedEgg == EggPickupReward.ItemName || IsNearMysteryEgg(trimmedEgg)))
             return EggPickupReward.ItemName;
+        if (trimmedEgg.Length >= 2 && trimmedEgg.EndsWith('蛋'))
+            return _aliases.GetValueOrDefault(trimmedEgg, trimmedEgg);
         return _aliases.GetValueOrDefault(name, name);
     }
     public bool IsOfficial(string name) => _names.Contains(CanonicalName(name));
@@ -60,7 +87,10 @@ public sealed class PickupAllowlistCatalog
     public bool Allows(string name, PickupPreferences preferences)
     {
         var canonical = CanonicalName(name);
-        return preferences.IsEnabled(canonical) && (_names.Contains(canonical) || preferences.IsCustom(canonical));
+        if (!preferences.IsEnabled(canonical)) return false;
+        if (_names.Contains(canonical) || preferences.IsCustom(canonical)) return true;
+        // Wild named kibo eggs (e.g. 柔风鹰蛋, 布鲁达蛋, 普通的恩赞奇波蛋) share the "神秘的蛋" egg allowlist toggle.
+        return IsEggName(canonical) && preferences.IsEnabled(EggPickupReward.ItemName);
     }
 
     public PickupPreferences Normalize(PickupPreferences preferences)

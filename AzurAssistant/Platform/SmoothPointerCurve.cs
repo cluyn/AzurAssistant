@@ -42,12 +42,34 @@ internal static class SmoothPointerCurve
         var prevX = 0;
         var prevY = 0;
 
+        // Subtle zero-sum wrist arc for pure horizontal sweeps so camera pans feel organic without drifting pitch.
+        var arcAmplitude = 0.0;
+        if (jitter is not null && totalDy == 0 && Math.Abs(totalDx) >= 120 && steps >= 6)
+        {
+            var sign = jitter.Next(2) == 0 ? 1.0 : -1.0;
+            arcAmplitude = sign * Math.Clamp(Math.Abs(totalDx) * 0.0045, 2.0, 7.0);
+        }
+
+        // Slightly asymmetric natural ease (faster initial wrist acceleration, softer settle into target).
+        var accelBias = jitter is null ? 0.5 : 0.42 + jitter.NextDouble() * 0.10;
+
         for (var i = 1; i <= steps; i++)
         {
             var t = (double)i / steps;
-            var eased = t < 0.5 ? 4 * t * t * t : 1 - Math.Pow(-2 * t + 2, 3) / 2;
+            double eased;
+            if (t < accelBias)
+            {
+                var u = t / accelBias;
+                eased = accelBias * u * u * u;
+            }
+            else
+            {
+                var u = (1.0 - t) / (1.0 - accelBias);
+                eased = 1.0 - (1.0 - accelBias) * u * u * u;
+            }
             var targetX = i == steps ? totalDx : (int)Math.Round(totalDx * eased);
-            var targetY = i == steps ? totalDy : (int)Math.Round(totalDy * eased);
+            var arcOffset = i == steps ? 0.0 : Math.Sin(Math.PI * t) * arcAmplitude;
+            var targetY = i == steps ? totalDy : (int)Math.Round(totalDy * eased + arcOffset);
             var stepDx = (long)targetX - prevX;
             var stepDy = (long)targetY - prevY;
             prevX = targetX;
