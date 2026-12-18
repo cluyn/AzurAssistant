@@ -236,6 +236,7 @@ public sealed class RouteTask(INavigationRecognizer recognizer, RouteDefinition 
                                 mover = null;
                                 finalArrival = null;
                                 context.Log($"第 {index + 1} 步尝试恢复（{stepRetries}/1）：{reason}");
+                                await TryReturnToWorldAsync();
                                 await context.Execution.WaitAsync(token);
                                 continue;
                             }

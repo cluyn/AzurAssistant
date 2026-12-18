@@ -179,6 +179,11 @@ public sealed class CoordinateMover(TaskContext context, NavigationSession sessi
     {
         public NavigationObservation At { get; } = at;
     }
+    private sealed class FlightBlocked(NavigationObservation at, bool escalate) : Exception
+    {
+        public NavigationObservation At { get; } = at;
+        public bool Escalate { get; } = escalate;
+    }
 
     public async Task<MapPosition> MoveAsync(MapPosition target, CancellationToken token, double maximumDistance = 250,
         Action<double>? verifiedMapDistance = null, bool flowThrough = false,
@@ -891,6 +896,30 @@ public sealed class CoordinateMover(TaskContext context, NavigationSession sessi
                 else if (++stalledRecoveries >= 3) throw new WaypointStuckException("连续三次重新定位后仍未接近目标，已停止。");
                 CheckProgressStall(remaining);
             }
+            catch (FlightBlocked blocked)
+            {
+                try { current = await ClimbOverFlightObstacleAsync(blocked.At, blocked.Escalate, obstacle, token); }
+                catch (ObservationInvalidatedException)
+                {
+                    await context.Execution.WaitAsync(token);
+                    try
+                    {
+                        if (await RecoverMovingPosition(blocked.At, 0, false, JumpRadius)) return target;
+                    }
+                    catch (MinimapUnavailableException ex)
+                    {
+                        var anchor = await session.RecoverLocalAnchorAsync(blocked.At.Position!, blocked.At.Frame, JumpRadius, generation, token,
+                            independentMapFix: ex is FlightRecoveryRadiusException);
+                        var fix = await Recover(anchor.Position, anchor.World.Frame, 8, anchor.Generation);
+                        if (fix is null) return _mapArrival!.Position;
+                        current = fix;
+                    }
+                }
+                session.CheckMovementGeneration();
+                if (current.Position is { } afterClimb && afterClimb.SameMap(target))
+                    CheckProgressStall(afterClimb.DistanceTo(target));
+                motion = null;
+            }
             catch (BlockedAhead blocked)
             {
                 try { current = await StepOverAsync(blocked.At, target, obstacle, token); }
@@ -994,8 +1023,11 @@ public sealed class CoordinateMover(TaskContext context, NavigationSession sessi
                     return true;
                 case "ascend":
                     context.Log($"AI 视觉建议拉高/跳跃越障（{advice.ModelUsed}）：{advice.Reason}");
-                    using (await context.Input.BeginKeyHoldAsync(actFrame, GameKey.Jump, token))
-                        await context.Execution.DelayAsync(TimeSpan.FromMilliseconds(550), token);
+                    if (session.Flying)
+                        await HoldFlightClimbAsync(actFrame, TimeSpan.FromMilliseconds(2200), token);
+                    else
+                        using (await context.Input.BeginKeyHoldAsync(actFrame, GameKey.Jump, token))
+                            await context.Execution.DelayAsync(TimeSpan.FromMilliseconds(550), token);
                     return true;
                 default:
                     return false;
@@ -1007,6 +1039,44 @@ public sealed class CoordinateMover(TaskContext context, NavigationSession sessi
             context.Log($"AI 卡点脱困未执行：{ex.Message}");
             return false;
         }
+    }
+
+    private async Task HoldFlightClimbAsync(FrameSnapshot startFrame, TimeSpan duration, CancellationToken token)
+    {
+        var frame = startFrame;
+        using var climbHold = await context.Input.BeginKeyHoldAsync(frame, GameKey.Jump, token);
+        var stop = context.Execution.Elapsed + duration;
+        while (context.Execution.Elapsed < stop)
+        {
+            var left = stop - context.Execution.Elapsed;
+            if (left <= TimeSpan.FromMilliseconds(100))
+            {
+                await context.Execution.DelayAsync(left, token);
+                break;
+            }
+            await context.Execution.DelayAsync(TimeSpan.FromMilliseconds(60), token);
+            var next = await context.Frames.ReadForInputCheckAsync(frame.SystemTimestamp, token);
+            if (next is null || next.Id <= frame.Id || !frame.SameViewport(next))
+                throw new ObservationInvalidatedException();
+            await climbHold.RefreshAsync(next, token);
+            frame = next;
+        }
+    }
+
+    private async Task<NavigationObservation> ClimbOverFlightObstacleAsync(NavigationObservation blocked, bool escalate,
+        ObstacleAttempts obstacle, CancellationToken token)
+    {
+        var duration = escalate ? TimeSpan.FromMilliseconds(3000) : TimeSpan.FromMilliseconds(1800);
+        var pos = blocked.Position!;
+        context.Log(escalate
+            ? $"飞行再次遇障，在 ({pos.X:F1}, {pos.Y:F1}) 垂直拉升 {duration.TotalSeconds:0.#} 秒越障"
+            : $"飞行遇障，在 ({pos.X:F1}, {pos.Y:F1}) 垂直拉升 {duration.TotalSeconds:0.#} 秒越障");
+        var fresh = await LocateAsync("飞行拉升越障前确认画面", token, 0);
+        await HoldFlightClimbAsync(fresh.Frame, duration, token);
+        obstacle.Record(pos);
+        await context.Execution.DelayAsync(TimeSpan.FromMilliseconds(140), token);
+        try { return await LocateAsync("飞行拉升越障后重新定位", token, 100); }
+        catch (MinimapUnavailableException) { return fresh; }
     }
 
     private async Task<NavigationObservation> StepOverAsync(NavigationObservation blocked, MapPosition target, ObstacleAttempts obstacle,
@@ -1086,14 +1156,20 @@ public sealed class CoordinateMover(TaskContext context, NavigationSession sessi
         private MapPosition? _takeoff;
         private int _count;
 
-        public bool NextIsDouble(MapPosition position, MapPosition target)
+        public bool NextIsDouble(MapPosition position, MapPosition target, bool flying = false)
         {
-            // Progress or a distinct location starts a new obstacle. Require actual positions
-            // before escalating, even when navigation switches from the minimap to the region map.
-            if (_takeoff is null || !_takeoff.SameMap(position) || _takeoff.DistanceTo(position) >= 6 ||
-                _takeoff.DistanceTo(target) - position.DistanceTo(target) >= 3)
+            // Progress or a distinct location starts a new obstacle. While flying, sliding sideways
+            // along a curved cliff face can shave 10-15px off target distance without actually clearing
+            // the obstacle, so require >= 25px of real forward progress (~0.8s of open flight) to reset.
+            var reset = _takeoff is null || !_takeoff.SameMap(position)
+                || (flying
+                    ? _takeoff.DistanceTo(target) - position.DistanceTo(target) >= 25
+                    : (_takeoff.DistanceTo(position) >= 6 || _takeoff.DistanceTo(target) - position.DistanceTo(target) >= 3));
+            if (reset)
                 _count = 0;
-            if (_count >= 2) throw new WaypointStuckException("同一障碍连续两次越障后仍未接近目标，建议在通行处补录点位。");
+            if (_count >= 2) throw new WaypointStuckException(flying
+                ? "飞行遇障连续两次拉升后仍未接近目标，自动触发脱困或跳过该点位。"
+                : "同一障碍连续两次越障后仍未接近目标，建议在通行处补录点位。");
             return _count == 1;
         }
 
@@ -1990,9 +2066,11 @@ public sealed class CoordinateMover(TaskContext context, NavigationSession sessi
                         previous = current;
                         continue;
                     }
-                    if (distance <= 8) throw new BlockedAhead(current);
+                    if (distance <= 8 && !session.Flying) throw new BlockedAhead(current);
                     if (!NavigationSession.Fresh(current.Frame)) throw new TravelFixLost(current, speed, "越障定位帧已过期");
-                    var doubleJump = obstacle.NextIsDouble(current.Position, target);
+                    var doubleJump = obstacle.NextIsDouble(current.Position, target, session.Flying);
+                    if (session.Flying)
+                        throw new FlightBlocked(current, doubleJump);
                     await RenewAsync(current.Frame, moveToken);
                     try
                     {
@@ -2247,6 +2325,7 @@ internal sealed class ForwardProgress(TimeSpan start, double initialDistance, do
     private double _normalSpeed = measuredSpeed ?? 0, _previousSpeed = measuredSpeed ?? 0;
     private int _slowWindows;
     private TimeSpan? _flightSlowSince;
+    private double _flightSlowOriginDistance;
 
     internal bool WatchingSlowFlight => _flightSlowSince.HasValue;
 
@@ -2257,7 +2336,7 @@ internal sealed class ForwardProgress(TimeSpan start, double initialDistance, do
             if (Observe(now, distance))
             {
                 _flightSlowSince = _windowStart = now;
-                _windowDistance = distance;
+                _windowDistance = _flightSlowOriginDistance = distance;
             }
             return false;
         }
@@ -2279,7 +2358,10 @@ internal sealed class ForwardProgress(TimeSpan start, double initialDistance, do
             _windowStart = now;
             _windowDistance = distance;
         }
-        return (now - since).TotalSeconds >= 5;
+        var slowSeconds = (now - since).TotalSeconds;
+        // Dead-stopped against a tree/cliff (< 2px closer in 1.5s): climb right away instead of grinding for 5s.
+        if (slowSeconds >= 1.5 && _flightSlowOriginDistance - distance < 2.0) return true;
+        return slowSeconds >= 3.5;
     }
 
     public bool Observe(TimeSpan now, double distance)

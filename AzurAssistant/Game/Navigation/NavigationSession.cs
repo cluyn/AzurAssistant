@@ -120,7 +120,8 @@ public sealed partial class NavigationSession(TaskContext context, INavigationRe
                 }
                 if (generation != context.Execution.Generation || !context.Execution.IsObservationCurrent(frame))
                 { diagnostic = "识别期间任务或视口已变化"; previous = null; continue; }
-                if (!(observationOnly ? Fresh(frame, 2000) : Fresh(frame)))
+                var maxObservationAgeMs = observation.Page == NavigationPage.LocalMap ? 5000 : 2000;
+                if (!(observationOnly ? Fresh(frame, maxObservationAgeMs) : Fresh(frame)))
                 {
                     diagnostic = $"识别后画面过期，帧龄 {Age(frame).TotalMilliseconds:F0}ms；{observation.Diagnostic}；位置{(observation.Position is null ? "未知" : "有效")}";
                     previous = null;
