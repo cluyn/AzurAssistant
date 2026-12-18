@@ -1,8 +1,8 @@
 {
   "SchemaVersion": 1,
   "Product": "AzurAssistant",
-  "ProductVersion": "1.0.6",
+  "ProductVersion": "1.1.0",
   "BuildNumber": 0,
-  "ReleaseId": "v1.0.6-custom.261219.2",
+  "ReleaseId": "v1.1",
   "Architecture": "win-x64"
 }

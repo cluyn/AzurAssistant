@@ -11,17 +11,15 @@ public sealed record AssistantVersionInfo(string ReleaseId, string BuildTimestam
 
     public string ShortBuildStamp => string.IsNullOrEmpty(BuildTimestamp) ? "" : $"构建 {BuildTimestamp}";
 
-    public string WindowTitle => string.IsNullOrEmpty(BuildTimestamp)
-        ? $"蔚蓝助手 · 定制版 {ReleaseId}"
-        : $"蔚蓝助手 · 定制版 {ReleaseId} ({BuildTimestamp})";
+    public string WindowTitle => $"蔚蓝助手 {ReleaseId}";
 
     public string Banner => string.IsNullOrEmpty(BuildTimestamp)
-        ? $"蔚蓝助手 · 定制版 {ReleaseId}"
-        : $"蔚蓝助手 · 定制版 {ReleaseId}（{ShortBuildStamp}）";
+        ? $"蔚蓝助手 {ReleaseId}"
+        : $"蔚蓝助手 {ReleaseId}（{ShortBuildStamp}）";
 
     private static AssistantVersionInfo Load()
     {
-        var releaseId = "v1.0.6-custom";
+        var releaseId = "v1.1";
         try
         {
             var path = Path.Combine(AppContext.BaseDirectory, "release.json");

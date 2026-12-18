@@ -22,7 +22,7 @@ public static class Bootstrapper
     {
         var dataDirectory = settingsPath is null ? DataRoot() : Path.GetDirectoryName(Path.GetFullPath(settingsPath))!;
         var log = startupLog ?? new DailyLogStore(Path.Combine(dataDirectory, "logs"));
-        log.Write($"{AssistantVersionInfo.Current.Banner} 已就绪");
+        log.Write($"蔚蓝助手 {AssistantVersionInfo.Current.ReleaseId} 已就绪");
         var settings = new SettingsStore(settingsPath ?? Path.Combine(dataDirectory, "settings.json"),
             preferences => PickupAllowlistCatalog.Default.Normalize(preferences));
         // The game mode is fixed at start-up; the local client path is unchanged.
@@ -163,7 +163,7 @@ public static class Bootstrapper
             source.Validate(); release.Validate();
             if (!source.IsConfigured)
             {
-                window.ViewModel.SetUpdateStatus(false, $"定制版（{AssistantVersionInfo.Current.ReleaseId} · {AssistantVersionInfo.Current.ShortBuildStamp}）已停用上游在线更新，防止覆盖本地构建。");
+                window.ViewModel.SetUpdateStatus(false, $"定制版（{AssistantVersionInfo.Current.ReleaseId}）已停用上游在线更新，防止覆盖本地构建。");
             }
             else
             {

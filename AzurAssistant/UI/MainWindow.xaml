@@ -2,7 +2,7 @@
  xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
  xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
  xmlns:ui="clr-namespace:AzurAssistant.UI"
- Title="{Binding WindowTitle, FallbackValue='蔚蓝助手 · 定制版'}" Icon="/AzurAssistant;component/assets/branding/app.ico" Width="1180" Height="820" MinWidth="980" MinHeight="780"
+ Title="{Binding WindowTitle, FallbackValue='蔚蓝助手 v1.1'}" Icon="/AzurAssistant;component/assets/branding/app.ico" Width="1180" Height="820" MinWidth="980" MinHeight="780"
  WindowStartupLocation="CenterScreen" Background="{DynamicResource WindowBackground}" Foreground="{DynamicResource Ink}" FontFamily="Microsoft YaHei UI, Segoe UI" FontSize="13"
  UseLayoutRounding="True" Loaded="OnLoaded" Closing="OnClosing" PreviewMouseDown="OnWindowMouseDown">
  <Window.Resources>
@@ -344,10 +344,9 @@
      </RadioButton>
     </StackPanel>
     <StackPanel Grid.Row="3" Margin="5,0,0,0" ToolTip="{Binding VersionTooltip}">
-     <Border Background="{DynamicResource DividerBrush}" Height="1" Margin="0,0,0,14" />
+     <Border Background="{DynamicResource DividerBrush}" Height="1" Margin="0,0,0,16" />
      <TextBlock Text="AZUR ASSISTANT · 定制版" Foreground="{DynamicResource Subtle}" FontSize="10" FontWeight="SemiBold" />
-     <TextBlock Text="{Binding VersionDisplay, FallbackValue='v1.0.6-custom'}" Foreground="{DynamicResource Muted}" FontSize="11" FontWeight="SemiBold" Margin="0,5,0,0" TextTrimming="CharacterEllipsis" />
-     <TextBlock Text="{Binding BuildStampDisplay, FallbackValue=''}" Foreground="{DynamicResource Subtle}" FontSize="10" Margin="0,2,0,0" TextTrimming="CharacterEllipsis" />
+     <TextBlock Text="{Binding VersionDisplay, FallbackValue='v1.1'}" Foreground="{DynamicResource Muted}" FontSize="12" FontWeight="SemiBold" Margin="0,6,0,0" />
     </StackPanel>
    </Grid>
   </Border>
