@@ -1142,6 +1142,76 @@ public sealed class WindowsGameInput(Func<GameWindow> findWindow) : IGameInput, 
             return pressedAt;
         }
 
+        public async Task PulseAuxiliaryAsync(FrameSnapshot observation, GameKey auxiliaryKey, TimeSpan duration, CancellationToken cancellation)
+        {
+            if (key != GameKey.Forward || auxiliaryKey is not (GameKey.Sprint or GameKey.Jump or GameKey.MovementMode))
+                return;
+            var ms = (int)Math.Clamp(Math.Round(duration.TotalMilliseconds), 25, 450);
+            var scan = checked((ushort)MapVirtualKey((uint)auxiliaryKey, 0));
+            if (scan == 0) return;
+            var pressed = false;
+            lock (owner._holdGate)
+            {
+                cancellation.ThrowIfCancellationRequested();
+                token.ThrowIfCancellationRequested();
+                if (_stopped || owner._continuous != this || !_frame.SameViewport(observation))
+                    throw new ObservationInvalidatedException();
+                owner.ValidateHoldFrame(observation);
+                if (owner._heldScans.Contains(scan)) return;
+                if (SendInput(1, [KeyboardEvent(scan, false)], Marshal.SizeOf<Input>()) != 1)
+                    return;
+                owner._heldScans.Add(scan);
+                pressed = true;
+            }
+            if (!pressed) return;
+            try { await Task.Delay(ms, cancellation).ConfigureAwait(false); }
+            finally
+            {
+                lock (owner._holdGate)
+                {
+                    if (owner._continuous == this && owner._heldScans.Contains(scan))
+                    {
+                        if (SendInput(1, [KeyboardEvent(scan, true)], Marshal.SizeOf<Input>()) != 1)
+                            owner.ReleaseAll();
+                        else
+                            owner._heldScans.Remove(scan);
+                    }
+                }
+            }
+        }
+
+        public Task SetAuxiliaryKeyAsync(FrameSnapshot observation, GameKey auxiliaryKey, bool down, CancellationToken cancellation)
+        {
+            if (key != GameKey.Forward || auxiliaryKey is not (GameKey.Sprint or GameKey.Jump or GameKey.MovementMode))
+                return Task.CompletedTask;
+            var scan = checked((ushort)MapVirtualKey((uint)auxiliaryKey, 0));
+            if (scan == 0) return Task.CompletedTask;
+            lock (owner._holdGate)
+            {
+                if (!down)
+                {
+                    if (owner._continuous == this && owner._heldScans.Contains(scan))
+                    {
+                        if (SendInput(1, [KeyboardEvent(scan, true)], Marshal.SizeOf<Input>()) != 1)
+                            owner.ReleaseAll();
+                        else
+                            owner._heldScans.Remove(scan);
+                    }
+                    return Task.CompletedTask;
+                }
+                cancellation.ThrowIfCancellationRequested();
+                token.ThrowIfCancellationRequested();
+                if (_stopped || owner._continuous != this || !_frame.SameViewport(observation))
+                    throw new ObservationInvalidatedException();
+                owner.ValidateHoldFrame(observation);
+                if (owner._heldScans.Contains(scan)) return Task.CompletedTask;
+                if (SendInput(1, [KeyboardEvent(scan, false)], Marshal.SizeOf<Input>()) != 1)
+                    throw new InvalidOperationException("Windows拒绝同步辅助飞行按键。");
+                owner._heldScans.Add(scan);
+            }
+            return Task.CompletedTask;
+        }
+
         public Task RefreshAsync(FrameSnapshot observation, CancellationToken cancellation)
         {
             lock (owner._holdGate)

@@ -94,7 +94,7 @@ public sealed record HumanClickOptions(int DriftTolerancePixels = 14, int MinMov
     public static HumanClickOptions Default { get; } = new();
 }
 public enum GameKey { Escape = 0x1B, Interact = 0x46, AutoBattle = 0x70, Slot1 = 0x31, Slot2 = 0x32, Slot3 = 0x33, Q = 0x51, E = 0x45, R = 0x52,
-    Map = 0x4D, HomePortal = 0x48, Forward = 0x57, Left = 0x41, Backward = 0x53, Right = 0x44, Mount = 0x54, MovementMode = 0x11, Jump = 0x20 }
+    Map = 0x4D, HomePortal = 0x48, Forward = 0x57, Left = 0x41, Backward = 0x53, Right = 0x44, Mount = 0x54, MovementMode = 0x11, Jump = 0x20, Sprint = 0xA0 }
 
 /// <summary>A single held movement key that expires without fresh observations; pause, cancellation and disposal release it.</summary>
 public interface IContinuousKeyHold : IDisposable
@@ -105,6 +105,10 @@ public interface IContinuousKeyHold : IDisposable
     Task RefreshAsync(FrameSnapshot observation, CancellationToken token);
     /// <summary>Taps Space once during the forward hold, or twice 50 ms apart for a confirmed retry.</summary>
     Task JumpAsync(FrameSnapshot observation, CancellationToken token, bool doubleJump = false) => throw new NotSupportedException("当前输入不支持向前跳跃。");
+    /// <summary>Pulses an auxiliary key (e.g. LeftShift flight boost) concurrently without releasing the active forward hold.</summary>
+    Task PulseAuxiliaryAsync(FrameSnapshot observation, GameKey auxiliaryKey, TimeSpan duration, CancellationToken token) => Task.CompletedTask;
+    /// <summary>Toggles an auxiliary key (Space ascend / Ctrl descend / Shift boost) concurrently while the forward hold remains active.</summary>
+    Task SetAuxiliaryKeyAsync(FrameSnapshot observation, GameKey auxiliaryKey, bool down, CancellationToken token) => Task.CompletedTask;
 }
 
 /// <summary>One simultaneous A/D hold for a rhythm note; release is explicit and disposal is always safe.

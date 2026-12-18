@@ -27,6 +27,7 @@ internal static class CloudKeyMap
         GameKey.HomePortal => new("h", "KeyH", 72),
         GameKey.MovementMode => new("Control", "ControlLeft", 17, Location: 1, Modifiers: 2),
         GameKey.Jump => new(" ", "Space", 32),
+        GameKey.Sprint => new("Shift", "ShiftLeft", 16, Location: 1, Modifiers: 8),
         _ => throw new ArgumentOutOfRangeException(nameof(key), $"云游戏模式没有为按键 {key} 配置映射。")
     };
 }

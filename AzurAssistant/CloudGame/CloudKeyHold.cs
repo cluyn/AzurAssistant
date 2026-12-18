@@ -123,6 +123,46 @@ internal sealed partial class CloudGameInput
             return pressedAt;
         }
 
+        public async Task PulseAuxiliaryAsync(FrameSnapshot observation, GameKey auxiliaryKey, TimeSpan duration, CancellationToken cancellation)
+        {
+            if (Key != GameKey.Forward || auxiliaryKey is not (GameKey.Sprint or GameKey.Jump or GameKey.MovementMode))
+                return;
+            var ms = (int)Math.Clamp(Math.Round(duration.TotalMilliseconds), 25, 450);
+            await SetAuxiliaryKeyAsync(observation, auxiliaryKey, true, cancellation);
+            try { await Task.Delay(ms, cancellation); }
+            finally { await SetAuxiliaryKeyAsync(observation, auxiliaryKey, false, CancellationToken.None); }
+        }
+
+        public async Task SetAuxiliaryKeyAsync(FrameSnapshot observation, GameKey auxiliaryKey, bool down, CancellationToken cancellation)
+        {
+            if (Key != GameKey.Forward || auxiliaryKey is not (GameKey.Sprint or GameKey.Jump or GameKey.MovementMode))
+                return;
+            var mapped = CloudKeyMap.For(auxiliaryKey);
+            if (!down)
+            {
+                bool release;
+                lock (owner._gate) release = owner._continuous == this && owner._heldKeys.Remove(auxiliaryKey);
+                if (release) await owner.Host.KeyAsync("keyUp", mapped);
+                return;
+            }
+            cancellation.ThrowIfCancellationRequested();
+            token.ThrowIfCancellationRequested();
+            if (!Current || !_frame.SameViewport(observation)) throw new ObservationInvalidatedException();
+            owner.ValidateHoldFrame(observation);
+            Task? press = null;
+            lock (owner._gate)
+            {
+                if (_stopped || owner._continuous != this || owner._heldKeys.Contains(auxiliaryKey)) return;
+                owner._heldKeys.Add(auxiliaryKey);
+                press = owner.Host.KeyAsync("keyDown", mapped);
+            }
+            if (press is not null)
+            {
+                await press;
+                owner.Host.NoteInput();
+            }
+        }
+
         public Task RefreshAsync(FrameSnapshot observation, CancellationToken cancellation)
         {
             try

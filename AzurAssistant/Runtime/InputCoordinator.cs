@@ -189,6 +189,19 @@ public sealed class InputCoordinator(IGameInput backend, Action<ResponseTiming>?
                 ObjectDisposedException.ThrowIf(_disposed, this);
                 return owner.ActAsync(frame, () => backendHold.JumpAsync(frame, token, doubleJump), token, holdGeneration: generation);
             }
+            public Task PulseAuxiliaryAsync(FrameSnapshot frame, GameKey auxiliaryKey, TimeSpan duration, CancellationToken token)
+            {
+                ObjectDisposedException.ThrowIf(_disposed, this);
+                return owner.ActAsync(frame, () => backendHold.PulseAuxiliaryAsync(frame, auxiliaryKey, duration, token), token,
+                    newInteraction: false, holdGeneration: generation);
+            }
+            public Task SetAuxiliaryKeyAsync(FrameSnapshot frame, GameKey auxiliaryKey, bool down, CancellationToken token)
+            {
+                ObjectDisposedException.ThrowIf(_disposed, this);
+                if (!down) return backendHold.SetAuxiliaryKeyAsync(frame, auxiliaryKey, false, token);
+                return owner.ActAsync(frame, () => backendHold.SetAuxiliaryKeyAsync(frame, auxiliaryKey, true, token), token,
+                    newInteraction: false, holdGeneration: generation);
+            }
             public Task RefreshAsync(FrameSnapshot frame, CancellationToken token)
             {
                 ObjectDisposedException.ThrowIf(_disposed, this);

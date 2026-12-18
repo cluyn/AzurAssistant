@@ -222,7 +222,7 @@ public sealed class MapTeleporter(TaskContext context, INavigationRecognizer rec
         {
             var arrived = await WaitAsync(o => o.Page == NavigationPage.World && o.Position is { } p && destination.Contains(p)
                 && (landing is null || p.DistanceTo(landing) <= target.ArrivalRadius), "验证传送后地图与落点", token,
-                recognizer.TeleportArrivalTimeout?.TotalSeconds ?? 60, 700,
+                recognizer.TeleportArrivalTimeout?.TotalSeconds ?? 60, context.SmoothHumanizedMode ? 240 : 700,
                 NavigationStability.Stationary);
             context.Log($"传送到达 {destination.Name} ({arrived.Position!.X:F1}, {arrived.Position.Y:F1})");
         }
@@ -276,10 +276,10 @@ public sealed class MapTeleporter(TaskContext context, INavigationRecognizer rec
                     }
                 }, "向目标移动地图视口", token, NavigationStability.Registration);
             var useFastSettle = context.SmoothHumanizedMode && !interruptedDrag && generation == context.Execution.Generation;
-            await context.Execution.DelayAsync(TimeSpan.FromMilliseconds(useFastSettle ? 140 : 300), token);
+            await context.Execution.DelayAsync(TimeSpan.FromMilliseconds(useFastSettle ? 80 : 300), token);
             current = await WaitAsync(o => o.Page == NavigationPage.LocalMap && correctMap(o) && o.Registration is not null,
                 "拖动后重新定位地图", token,
-                stableMilliseconds: useFastSettle ? 300 : 500,
+                stableMilliseconds: useFastSettle ? 130 : 500,
                 stability: NavigationStability.Registration,
                 requestFreshFrame: useFastSettle);
             if (current.TeleportIcon is not null) break;
@@ -343,7 +343,7 @@ public static class MapDragPlanner
         var target = transform.Unproject(x, y);
         var dx = 760 - target.X; var dy = 520 - target.Y;
         if (Math.Abs(dx) < 55 && Math.Abs(dy) < 55) return null;
-        var factor = Math.Min(1, Math.Min(640 / Math.Max(1, Math.Abs(dx)), 420 / Math.Max(1, Math.Abs(dy))));
+        var factor = Math.Min(1, Math.Min(1060 / Math.Max(1, Math.Abs(dx)), 650 / Math.Max(1, Math.Abs(dy))));
         var shiftX = (int)Math.Round(dx * factor); var shiftY = (int)Math.Round(dy * factor);
         // Translate the entire gesture inside the map interior, preserving its direction and length.
         var from = new ClientPoint(Math.Clamp(Origins[origin].X, 120 - Math.Min(0, shiftX), 1420 - Math.Max(0, shiftX)),

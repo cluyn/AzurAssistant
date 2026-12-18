@@ -37,17 +37,30 @@ public sealed class RouteTask(INavigationRecognizer recognizer, RouteDefinition 
         }
     }
 
+    internal static bool CanBlendFlightLift(RouteDefinition route, int actionIndex, string defaultMapId)
+    {
+        if (actionIndex < 0 || actionIndex + 1 >= route.Points.Count) return false;
+        var point = route.Points[actionIndex];
+        if (point.Action is not { Kind: "ascend" or "descend", Seconds: > 0 and <= 2.5 }) return false;
+        var next = route.Points[actionIndex + 1];
+        return IsCoordinateWaypoint(next) && (point.Map?.Id ?? defaultMapId) == (next.Map?.Id ?? defaultMapId);
+    }
+
     internal static bool CanFlowIntoNext(RouteDefinition route, int index, string defaultMapId, bool autoPickup, bool flying = false)
     {
         if (index < 0 || index + 1 >= route.Points.Count) return false;
         var current = route.Points[index];
-        if (autoPickup
-            && (!flying || PickupAllowlistCatalog.IsChestName(current.Name) || PickupAllowlistCatalog.IsEggName(current.Name)))
+        if (!IsCoordinateWaypoint(current)) return false;
+        if (autoPickup && (!flying || PickupAllowlistCatalog.IsEggName(current.Name)))
             return false;
+        var currentMap = current.Map?.Id ?? defaultMapId;
         var next = route.Points[index + 1];
-        return current.TeleportId is null && current.Action is null
-            && next.TeleportId is null && next.Action is null
-            && (current.Map?.Id ?? defaultMapId) == (next.Map?.Id ?? defaultMapId);
+        if (IsCoordinateWaypoint(next) && (next.Map?.Id ?? defaultMapId) == currentMap)
+            return true;
+        // Flying mounts can carry forward W seamlessly into a gentle <=2.5s mid-flight ascend/descend
+        // followed by a coordinate waypoint on the same map, avoiding a full stop-and-reaccelerate penalty.
+        return flying && CanBlendFlightLift(route, index + 1, defaultMapId)
+            && (next.Map?.Id ?? defaultMapId) == currentMap;
     }
 
     internal static bool IsCoordinateWaypoint(RoutePoint point) => point.TeleportId is null && point.Action is null;
@@ -420,7 +433,10 @@ public sealed class RouteTask(INavigationRecognizer recognizer, RouteDefinition 
                 context.Log($"路线 {route.Name}：{i + 1}/{route.Points.Count}，{point.Name}");
                 var map = point.Map is { } owner ? recognizer.Maps.Single(m => m.Id == owner.Id) : firstMap;
                 session.ObserveRouteWorld = null;
-                if (point.Action is not null || point.TeleportId is not null) mover?.ReleaseCarriedHold();
+                var canBlendLift = context.SmoothHumanizedMode && stepRetries == 0 && session.Flying
+                    && mover is { HasCarriedHold: true } && pendingScreenshots?.HasPending != true
+                    && CanBlendFlightLift(route, i, firstMap.Id);
+                if (!canBlendLift && (point.Action is not null || point.TeleportId is not null)) mover?.ReleaseCarriedHold();
                 if (point.Action?.Kind == RouteDefinition.SweepAction)
                 {
                     using var suspended = await SuspendSwitchAsync(token);
@@ -509,10 +525,33 @@ public sealed class RouteTask(INavigationRecognizer recognizer, RouteDefinition 
                     using var suspended = await SuspendSwitchAsync(token);
                     NavigationObservation? prepared = null;
                     if (checkInitialRiding && action.Kind == "mount")
-                        prepared = await riding.EnsureOnFootAsync(await session.PrepareRouteAsync(token, activeMapId), token);
+                    {
+                        var initialWorld = await session.PrepareRouteAsync(token, activeMapId);
+                        if (action.MountType == "flying" && riding.IsFlying(initialWorld.Frame))
+                        {
+                            session.SetMount(true, flying: true);
+                            activeMount = action;
+                            checkInitialRiding = false;
+                            lastPointWasUncollectedEgg = false;
+                            mover = new CoordinateMover(context, session, initialWorld, riding.OnFoot, autoPickup) { HoldToken = token };
+                            finalArrival = null;
+                            context.Log("角色已在飞行坐骑上，跳过重复上下坐骑直接起飞");
+                            return;
+                        }
+                        prepared = await riding.EnsureOnFootAsync(initialWorld, token);
+                    }
                     checkInitialRiding = false;
                     if (action.Kind is "ascend" or "descend")
                     {
+                        if (canBlendLift)
+                        {
+                            var remainingBlend = TimeSpan.FromSeconds(action.Seconds!.Value) - liftApplied;
+                            if (remainingBlend > TimeSpan.Zero)
+                                mover!.QueueFlightLift(action.Kind == "ascend" ? GameKey.Jump : GameKey.MovementMode, remainingBlend);
+                            liftApplied = TimeSpan.FromSeconds(action.Seconds.Value);
+                            finalArrival = null;
+                            return;
+                        }
                         var reuseFlightContext = context.SmoothHumanizedMode && stepRetries == 0 && session.Flying
                             && mover is not null && pendingScreenshots?.HasPending != true;
                         if (reuseFlightContext)
@@ -683,13 +722,19 @@ public sealed class RouteTask(INavigationRecognizer recognizer, RouteDefinition 
                     if (collector is null) break;
                     if (session.Flying)
                     {
+                        if (mover!.HasCarriedHold)
+                        {
+                            // Flowed cleanly past a waypoint (including empty random chest spots where [F] never appeared):
+                            // skip collection immediately with zero hover delay!
+                            break;
+                        }
                         if (!isChestPoint && !isEggPoint)
                         {
-                            var arrivalFrame = mover!.LastObservedFrame;
+                            var arrivalFrame = mover.LastObservedFrame;
                             if (arrivalFrame is null || !NavigationSession.Fresh(arrivalFrame) || !pickup!.IsPromptVisible(arrivalFrame))
                                 break;
                         }
-                        mover!.ReleaseCarriedHold();
+                        mover.ReleaseCarriedHold();
                     }
                     try
                     {

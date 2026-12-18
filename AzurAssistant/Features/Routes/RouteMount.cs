@@ -9,6 +9,7 @@ internal sealed class RouteMount(TaskContext context, NavigationSession session)
     private static readonly TimeSpan TransitionDelay = TimeSpan.FromSeconds(3);
     private readonly MountHud _hud = new();
     internal bool Riding(FrameSnapshot frame) => _hud.IsRiding(frame);
+    internal bool IsFlying(FrameSnapshot frame) => _hud.IsFlying(frame);
     internal bool OnFoot(FrameSnapshot frame) => _hud.IsOnFoot(frame);
 
     internal async Task<NavigationObservation> EnsureOnFootAsync(NavigationObservation start, CancellationToken token)
@@ -40,7 +41,7 @@ internal sealed class RouteMount(TaskContext context, NavigationSession session)
         {
             var flying = action.MountType == "flying";
             bool IsExpectedMount(FrameSnapshot sample) => flying ? _hud.IsFlying(sample) : _hud.IsGroundMount(sample);
-            if (mountSelected && IsExpectedMount(frame))
+            if ((mountSelected || flying) && IsExpectedMount(frame))
             {
                 session.SetMount(true, flying);
                 return;
