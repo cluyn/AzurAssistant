@@ -49,6 +49,9 @@ public sealed class PickupAllowlistCatalog
 
     private sealed record CatalogData(int SchemaVersion, Dictionary<string, string[]> Categories, Dictionary<string, string> Aliases);
 
+    public static bool IsChestName(string? name) =>
+        !string.IsNullOrWhiteSpace(name) && name.Contains("宝箱", StringComparison.Ordinal);
+
     public static bool IsEggName(string? name)
     {
         if (string.IsNullOrWhiteSpace(name)) return false;

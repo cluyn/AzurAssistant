@@ -132,14 +132,44 @@ public sealed class PickupRecognizer : IPickupRecognizer
         var text = await _ocr.ReadAsync(frame, token, nameRegion, 2);
         var name = ReadName(text, .70, AllowsPickup);
         var compact = _assets.HasAdditionalHud ? CompactNameRegion(frame, nameRegion) : null;
+        var triedCompact2 = false;
         if (compact is { } compactArea
             && (name.Length == 0 || name.Any(character => !char.IsLetterOrDigit(character))
                 || text.Any(line => line.X + line.Width > compactArea.X + compactArea.Width)))
         {
             // The selected label can end well before the scenery showing through its translucent row.
+            triedCompact2 = true;
             var shortText = await _ocr.ReadAsync(frame, token, compactArea, 2);
             var shortName = ReadName(shortText, .72, AllowsPickup);
             if (shortName.Length > 0) { name = shortName; text = shortText; }
+        }
+        if (collectible is not null && !AllowsPickup(name))
+        {
+            // Nearest-neighbor 2x upscaling can introduce staircase artifacts or clip tight 2-char
+            // Chinese labels on slightly soft/compressed frames (e.g. 宝箱->宝机/宝销, 金麦->金专).
+            // Retry at native 1x scale and on the compact text span before rejecting as Excluded.
+            bool TryAdopt(IReadOnlyList<TextRegion> candidateText, double minConfidence)
+            {
+                var candidate = ReadName(candidateText, minConfidence, AllowsPickup);
+                if (candidate.Length == 0 || !AllowsPickup(candidate)) return false;
+                var resolved = PickupAllowlistCatalog.Default.CanonicalName(candidate);
+                if (!PickupAllowlistCatalog.IsEggName(resolved) && HasTrailingGlyph(frame, nameRegion, candidate, candidateText))
+                    return false;
+                name = candidate;
+                text = candidateText;
+                return true;
+            }
+            var adopted = false;
+            if (compact is { } compactSpan)
+            {
+                adopted = TryAdopt(await _ocr.ReadAsync(frame, token, compactSpan, 1), .70);
+                if (!adopted && !triedCompact2)
+                    adopted = TryAdopt(await _ocr.ReadAsync(frame, token, compactSpan, 2), .72);
+            }
+            if (!adopted)
+                adopted = TryAdopt(await _ocr.ReadAsync(frame, token, nameRegion, 1), .70);
+            if (!adopted && compact is null)
+                TryAdopt(await _ocr.ReadAsync(frame, token, nameRegion, 3), .70);
         }
         if (name.Length == 0 && collectible is not null)
         {

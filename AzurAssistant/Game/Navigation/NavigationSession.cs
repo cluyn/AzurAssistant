@@ -13,8 +13,9 @@ public sealed partial class NavigationSession(TaskContext context, INavigationRe
     internal const double FlightArrivalRadius = 15;
     internal double WalkingArrivalRadius { get; init; } = GroundArrivalRadius;
     internal double ArrivalRadius => Flying ? FlightArrivalRadius : Mounted ? GroundArrivalRadius : WalkingArrivalRadius;
+    private volatile bool _flying;
     internal bool Mounted { get; private set; }
-    internal bool Flying { get; private set; }
+    internal bool Flying => _flying;
     internal string? RouteStep { get; set; }
     internal FlightTurnCalibration? FlightCalibration { get; init; }
     /// <summary>Session-persistent on-foot camera gain (degrees per mouse unit), reused across dismounts to avoid repeated 64px probes.</summary>
@@ -24,7 +25,7 @@ public sealed partial class NavigationSession(TaskContext context, INavigationRe
     internal Func<CancellationToken, ValueTask<IDisposable>>? SuspendAmbientInput { get; init; }
     internal Task<NavigationObservation> FlightHudReader(FrameSnapshot frame, CancellationToken token) => recognizer.ObserveFlightHudAsync(frame, token);
     internal Task<NavigationObservation> MinimapReader(FrameSnapshot frame, CancellationToken token) => recognizer.ObserveMinimapAsync(frame, token);
-    internal void SetMount(bool mounted, bool flying = false) { Mounted = mounted; Flying = mounted && flying; }
+    internal void SetMount(bool mounted, bool flying = false) { Mounted = mounted; _flying = mounted && flying; }
     internal Action<NavigationObservation>? ObserveRouteWorld { get; set; }
     internal Action<FrameSnapshot>? ObserveDepartureMap { get; set; }
     internal Action<MapPosition>? ObserveConfirmedPosition { get; init; }

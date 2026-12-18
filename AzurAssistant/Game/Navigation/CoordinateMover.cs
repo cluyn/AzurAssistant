@@ -35,6 +35,7 @@ public sealed class CoordinateMover(TaskContext context, NavigationSession sessi
     private string? _postLiftMapId;
 
     internal CancellationToken HoldToken { get; init; }
+    internal FrameSnapshot? LastObservedFrame => _lastVerified?.Frame ?? _mapArrival?.World.Frame;
 
     /// <summary>Reuses a fresh verified world fix for an in-flight lift on the same map/generation.</summary>
     internal NavigationObservation? TryGetLiftPreparation(string mapId)
@@ -257,7 +258,7 @@ public sealed class CoordinateMover(TaskContext context, NavigationSession sessi
             smoothOpenWorldGround ? MovementMode.Run
             : NearWalkingTarget(position) || gatherAtPoint && position.DistanceTo(target) <= 16 ? MovementMode.Walk : MovementMode.Run;
         bool PromptReadyNearTarget(NavigationObservation obs) =>
-            stopWhenPromptVisible is not null && !session.Mounted
+            stopWhenPromptVisible is not null && (!session.Mounted || session.Flying)
             && obs.Position is { } p && p.SameMap(target)
             && p.DistanceTo(target) <= Math.Max(4.2, arrivalRadius + 1.5)
             && stopWhenPromptVisible(obs.Frame);
@@ -622,7 +623,7 @@ public sealed class CoordinateMover(TaskContext context, NavigationSession sessi
                                 {
                                     turnSwitchSuspend?.Dispose();
                                     turnSwitchSuspend = null;
-                                }, effectiveArrivalRadius: arrivalRadius);
+                                }, effectiveArrivalRadius: arrivalRadius, stopWhenPromptVisible: stopWhenPromptVisible);
                         }
                         finally
                         {
@@ -1948,7 +1949,7 @@ public sealed class CoordinateMover(TaskContext context, NavigationSession sessi
                     break;
                 }
                 if (distance <= arrivalRadius) break;
-                if (stopWhenPromptVisible is not null && !session.Mounted
+                if (stopWhenPromptVisible is not null && (!session.Mounted || session.Flying)
                     && distance <= Math.Max(4.2, arrivalRadius + 1.5)
                     && stopWhenPromptVisible(current.Frame))
                     break;

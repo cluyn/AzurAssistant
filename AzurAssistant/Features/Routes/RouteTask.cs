@@ -37,10 +37,13 @@ public sealed class RouteTask(INavigationRecognizer recognizer, RouteDefinition 
         }
     }
 
-    internal static bool CanFlowIntoNext(RouteDefinition route, int index, string defaultMapId, bool autoPickup)
+    internal static bool CanFlowIntoNext(RouteDefinition route, int index, string defaultMapId, bool autoPickup, bool flying = false)
     {
-        if (autoPickup || index < 0 || index + 1 >= route.Points.Count) return false;
+        if (index < 0 || index + 1 >= route.Points.Count) return false;
         var current = route.Points[index];
+        if (autoPickup
+            && (!flying || PickupAllowlistCatalog.IsChestName(current.Name) || PickupAllowlistCatalog.IsEggName(current.Name)))
+            return false;
         var next = route.Points[index + 1];
         return current.TeleportId is null && current.Action is null
             && next.TeleportId is null && next.Action is null
@@ -74,7 +77,13 @@ public sealed class RouteTask(INavigationRecognizer recognizer, RouteDefinition 
         catch (System.IO.InvalidDataException ex) { return new(false, ex.Message); }
         Trace?.Break();
         var navigationContext = context;
-        var switchGate = route.CharacterSwitchEnabled == true ? new RouteSwitchGate(context.Execution) : null;
+        var hasFlyingMount = route.Points.Any(point => point.Action is { Kind: "mount", MountType: "flying" });
+        TimeSpan? groundSwitchInterval = route.CharacterSwitchEnabled == true && route.CharacterSwitchSeconds is int switchSeconds and >= 2
+            ? TimeSpan.FromSeconds(switchSeconds) : null;
+        TimeSpan? flyingSwitchInterval = hasFlyingMount || route.CharacterSwitchEnabled == true
+            ? RouteSwitchPulse.DefaultFlyingInterval : null;
+        var switchGate = groundSwitchInterval is not null || flyingSwitchInterval is not null
+            ? new RouteSwitchGate(context.Execution) : null;
         var watch = route.AutoCombat == true ? new RouteCombat(context, combat ?? CombatTemplates.Default, recognizer.HasTravelHud) : null;
         if (watch is not null) context = context with { Frames = watch };
         var tracingTeleport = false;
@@ -101,8 +110,13 @@ public sealed class RouteTask(INavigationRecognizer recognizer, RouteDefinition 
             => switchGate is null ? null : await switchGate.SuspendAsync(cancellation);
         var session = CreateSession();
         using var pulseStop = switchGate is null ? null : CancellationTokenSource.CreateLinkedTokenSource(token);
-        var pulse = switchGate is null ? null : new RouteSwitchPulse(navigationContext,
-            TimeSpan.FromSeconds(route.CharacterSwitchSeconds!.Value), switchGate, recognizer.HasTravelHud).RunAsync(pulseStop!.Token);
+        var pulse = switchGate is null ? null : new RouteSwitchPulse(
+            navigationContext,
+            groundSwitchInterval,
+            switchGate,
+            recognizer.HasTravelHud,
+            isFlying: () => Volatile.Read(ref session).Flying,
+            flyingInterval: flyingSwitchInterval).RunAsync(pulseStop!.Token);
         var kiboStopped = false;
         var captureKiboMap = ScreenshotOnSpecialKibo || AutoPinOnSpecialKibo;
         var pendingScreenshots = route.MarkKibo == true && captureKiboMap && !StopOnSpecialKibo
@@ -185,7 +199,7 @@ public sealed class RouteTask(INavigationRecognizer recognizer, RouteDefinition 
                         if (activeMount is not null || riding.Riding(encounter.Frame))
                             await riding.DismountAsync(new(encounter.Frame, NavigationPage.World), token);
                         await watch.FightAsync(encounter.Frame, token);
-                        session = CreateSession();
+                        Volatile.Write(ref session, CreateSession());
                         riding = new RouteMount(context, session);
                         finalArrival = null;
                         var location = await session.PrepareRouteAsync(token, activeMapId);
@@ -591,9 +605,14 @@ public sealed class RouteTask(INavigationRecognizer recognizer, RouteDefinition 
                 }
                 var target = map.Position(point.X!.Value, point.Y!.Value);
                 var isEggPoint = autoPickup && PickupAllowlistCatalog.IsEggName(point.Name);
-                var flowThrough = context.SmoothHumanizedMode && CanFlowIntoNext(route, i, firstMap.Id, autoPickup);
-                double? arrivalOverride = isEggPoint && context.SmoothHumanizedMode && !session.Mounted ? 2.6 : null;
-                Func<FrameSnapshot, bool>? promptStop = isEggPoint && pickup is not null ? pickup.IsPromptVisible : null;
+                var isChestPoint = autoPickup && PickupAllowlistCatalog.IsChestName(point.Name);
+                var flowThrough = context.SmoothHumanizedMode && CanFlowIntoNext(route, i, firstMap.Id, autoPickup, session.Flying);
+                double? arrivalOverride = isEggPoint && context.SmoothHumanizedMode && !session.Mounted
+                    ? 2.6
+                    : isChestPoint && session.Flying
+                        ? 8.5
+                        : null;
+                Func<FrameSnapshot, bool>? promptStop = (isEggPoint || isChestPoint) && pickup is not null ? pickup.IsPromptVisible : null;
                 lastPointWasUncollectedEgg = false;
                 while (true)
                 {
@@ -660,7 +679,17 @@ public sealed class RouteTask(INavigationRecognizer recognizer, RouteDefinition 
                         session.ObserveRouteWorld = null;
                         if (kiboMonitor is not null) kiboMonitor.NavigationCapturesMap = false;
                     }
-                    if (collector is null || session.Flying) break;
+                    if (collector is null) break;
+                    if (session.Flying)
+                    {
+                        if (!isChestPoint && !isEggPoint)
+                        {
+                            var arrivalFrame = mover!.LastObservedFrame;
+                            if (arrivalFrame is null || !NavigationSession.Fresh(arrivalFrame) || !pickup!.IsPromptVisible(arrivalFrame))
+                                break;
+                        }
+                        mover!.ReleaseCarriedHold();
+                    }
                     try
                     {
                         if (context.Execution.Generation != generation) continue;
