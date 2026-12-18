@@ -60,6 +60,10 @@ public sealed partial class MainViewModel(CapturePreviewService preview, DailyLo
     public bool IsFaulted { get; private set; }
     public string PreviewHint => IsFaulted ? "画面暂不可用" : "等待游戏画面";
     public string ConnectLabel => IsFaulted ? "重新连接" : "连接游戏";
+    public string WindowTitle => AssistantVersionInfo.Current.WindowTitle;
+    public string VersionDisplay => AssistantVersionInfo.Current.ReleaseId;
+    public string BuildStampDisplay => AssistantVersionInfo.Current.ShortBuildStamp;
+    public string VersionTooltip => AssistantVersionInfo.Current.Banner;
 
     public string SelectedPage
     {
