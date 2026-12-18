@@ -149,9 +149,14 @@ public sealed class CapturePreviewService(Func<IFrameSource> sourceFactory, Acti
     public async Task<FrameSnapshot?> ReadForInputCheckAsync(TimeSpan timestamp, CancellationToken token)
         => await ReadAfterAsync(timestamp, true, token);
 
+    private static readonly TimeSpan ExpediteFreshMaxAge = TimeSpan.FromMilliseconds(130);
+    private static readonly TimeSpan ExpediteRefreshWait = TimeSpan.FromMilliseconds(65);
+
     internal async Task<FrameSnapshot> ReadAfterAsync(TimeSpan timestamp, bool expedite, CancellationToken token)
     {
         var requestedAtId = long.MinValue;
+        FrameSnapshot? staleFallback = null;
+        TimeSpan freshDeadline = default;
         while (true)
         {
             token.ThrowIfCancellationRequested();
@@ -159,7 +164,24 @@ public sealed class CapturePreviewService(Func<IFrameSource> sourceFactory, Acti
             if (snapshot.State is PreviewState.Faulted or PreviewState.Idle)
                 throw new InvalidOperationException(snapshot.Message);
             var now = TimeSpan.FromSeconds((double)Stopwatch.GetTimestamp() / Stopwatch.Frequency);
-            if (snapshot.Frame is { } frame && frame.SystemTimestamp > timestamp && now - frame.SystemTimestamp <= TimeSpan.FromSeconds(1)) return frame;
+            if (snapshot.Frame is { } frame && frame.SystemTimestamp > timestamp && now - frame.SystemTimestamp <= TimeSpan.FromSeconds(1))
+            {
+                if (!expedite || now - frame.SystemTimestamp <= ExpediteFreshMaxAge)
+                    return frame;
+                if (staleFallback is null)
+                {
+                    staleFallback = frame;
+                    freshDeadline = now + ExpediteRefreshWait;
+                }
+                else if (frame.Id > staleFallback.Id || now >= freshDeadline)
+                {
+                    return frame;
+                }
+            }
+            else if (staleFallback is not null && now >= freshDeadline)
+            {
+                return staleFallback;
+            }
             if (expedite && requestedAtId != (snapshot.Frame?.Id ?? -1))
             {
                 requestedAtId = snapshot.Frame?.Id ?? -1;

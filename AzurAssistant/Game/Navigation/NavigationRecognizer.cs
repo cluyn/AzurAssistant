@@ -483,12 +483,25 @@ public sealed class NavigationRecognizer : INavigationRecognizer, IDisposable
                 result = FindBest(detail, seed, coarseLocations);
                 if (result is null)
                 {
-                    using var fine = MapImageMatcher.Extract(frame, wide, 1.65, true, token, detailedMinimap: true);
-                    using var finer = MapImageMatcher.Extract(frame, wide, 2.25, true, token, detailedMinimap: true);
-                    using var pooled = MapQueryFeatures.MergeScales(seed, detail, fine, finer);
-                    result = RefineSparseTerrain(pooled, detail, _landingHint ?? previous, coarseLocations, token);
-                    if (result is null && previous is not null && !_checkingLanding)
-                        return TrackCandidate(frame, previous, pooled, seed, token);
+                    var finerTask = Task.Run(() => MapImageMatcher.Extract(frame, wide, 2.25, true, token, detailedMinimap: true), token);
+                    MapQueryFeatures? fine = null;
+                    MapQueryFeatures? finer = null;
+                    try
+                    {
+                        fine = MapImageMatcher.Extract(frame, wide, 1.65, true, token, detailedMinimap: true);
+                        finer = finerTask.GetAwaiter().GetResult();
+                        using var pooled = MapQueryFeatures.MergeScales(seed, detail, fine, finer);
+                        result = RefineSparseTerrain(pooled, detail, _landingHint ?? previous, coarseLocations, token);
+                        if (result is null && previous is not null && !_checkingLanding)
+                            return TrackCandidate(frame, previous, pooled, seed, token);
+                    }
+                    finally
+                    {
+                        fine?.Dispose();
+                        if (finer is not null) finer.Dispose();
+                        else _ = finerTask.ContinueWith(static t => { if (t.IsCompletedSuccessfully) t.Result.Dispose(); },
+                            TaskScheduler.Default);
+                    }
                 }
                 if (result is not null) deepSift = true;
             }

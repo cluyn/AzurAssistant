@@ -296,7 +296,7 @@ file sealed class ArchiveEventBroadcaster : IDisposable
         if (_disposed || _watcher is not null || !Directory.Exists(_root)) return;
         try
         {
-            var watcher = new FileSystemWatcher(_root, "*.png")
+            var watcher = new FileSystemWatcher(_root, "*.*")
             {
                 IncludeSubdirectories = true,
                 NotifyFilter = NotifyFilters.FileName | NotifyFilters.LastWrite | NotifyFilters.Size | NotifyFilters.DirectoryName,
@@ -341,7 +341,14 @@ file sealed class ArchiveEventBroadcaster : IDisposable
                     var fi = new FileInfo(p);
                     return $"{p}|{fi.Length}|{fi.LastWriteTimeUtc.Ticks}";
                 })
-                .OrderBy(s => s, StringComparer.Ordinal);
+                .OrderBy(s => s, StringComparer.Ordinal)
+                .ToList();
+            var notesPath = Path.Combine(_root, "kibo-ai-notes.json");
+            if (File.Exists(notesPath))
+            {
+                var nfi = new FileInfo(notesPath);
+                entries.Add($"ai-notes|{nfi.Length}|{nfi.LastWriteTimeUtc.Ticks}");
+            }
             return string.Join('\n', entries);
         }
         catch

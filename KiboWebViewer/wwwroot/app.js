@@ -513,9 +513,17 @@
         titleRow.append(badge);
       }
 
+      if (typeof card.aiConfirmed === 'boolean') {
+        const aiBadge = document.createElement('span');
+        aiBadge.className = card.aiConfirmed ? 'badge-ai is-ok' : 'badge-ai is-warn';
+        aiBadge.textContent = card.aiConfirmed ? 'AI确认' : 'AI待核';
+        if (card.aiSummary) aiBadge.title = card.aiSummary;
+        titleRow.append(aiBadge);
+      }
+
       const time = document.createElement('time');
       time.className = 'card-time';
-      time.textContent = card.timestamp;
+      time.textContent = card.aiSummary ? `${card.timestamp} · ${card.aiSummary}` : card.timestamp;
 
       meta.append(titleRow, time);
 

@@ -26,7 +26,9 @@ public sealed record KiboCardDto(
     string Timestamp,
     IReadOnlyList<KiboPictureDto> Pictures,
     bool Caught,
-    string? CaughtAt);
+    string? CaughtAt,
+    bool? AiConfirmed = null,
+    string? AiSummary = null);
 
 public sealed record KiboDateSummaryDto(string Date, int Count);
 
@@ -196,6 +198,23 @@ public static class KiboArchiveReader
         return Path.Combine(localAppData, "AzurAssistant", "logs", "特殊标记");
     }
 
+    private sealed class AiNoteEntry
+    {
+        [JsonPropertyName("confirmed")] public bool Confirmed { get; set; }
+        [JsonPropertyName("summary")] public string? Summary { get; set; }
+    }
+
+    private static IReadOnlyDictionary<string, AiNoteEntry>? LoadAiNotes(string markerRoot)
+    {
+        var path = Path.Combine(markerRoot, "kibo-ai-notes.json");
+        if (!File.Exists(path)) return null;
+        try
+        {
+            return JsonSerializer.Deserialize<Dictionary<string, AiNoteEntry>>(File.ReadAllText(path, Encoding.UTF8));
+        }
+        catch { return null; }
+    }
+
     public static KiboArchiveResponse Read(
         string markerRoot,
         string? filterDate = null,
@@ -204,6 +223,8 @@ public static class KiboArchiveReader
         var nowText = DateTimeOffset.Now.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture);
         if (!Directory.Exists(markerRoot))
             return new([], filterDate, 0, 0, 0, [], nowText);
+
+        var aiNotes = LoadAiNotes(markerRoot);
 
         var dayFolders = Directory.EnumerateDirectories(markerRoot)
             .Select(folder => (Folder: folder, FolderName: Path.GetFileName(folder), Date: ReadDate(Path.GetFileName(folder))))
@@ -217,7 +238,7 @@ public static class KiboArchiveReader
 
         foreach (var day in dayFolders)
         {
-            var dayCards = ReadDay(day.Folder, day.Date!.Value, caughtMap).ToArray();
+            var dayCards = ReadDay(day.Folder, day.Date!.Value, caughtMap, aiNotes).ToArray();
             if (dayCards.Length == 0) continue;
             dates.Add(new(day.FolderName, dayCards.Length));
             total += dayCards.Length;
@@ -251,7 +272,9 @@ public static class KiboArchiveReader
         DateOnly.TryParseExact(text, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var date)
             ? date : null;
 
-    private static IEnumerable<KiboCardDto> ReadDay(string folder, DateOnly date, IReadOnlyDictionary<string, string>? caughtMap)
+    private static IEnumerable<KiboCardDto> ReadDay(string folder, DateOnly date,
+        IReadOnlyDictionary<string, string>? caughtMap,
+        IReadOnlyDictionary<string, AiNoteEntry>? aiNotes)
     {
         var dateText = date.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
         IEnumerable<string> files;
@@ -292,6 +315,8 @@ public static class KiboArchiveReader
             var caughtAt = caughtMap is not null && caughtMap.TryGetValue(id, out var ts) && !string.IsNullOrWhiteSpace(ts)
                 ? ts
                 : null;
+            AiNoteEntry? aiNote = null;
+            aiNotes?.TryGetValue($"{dateText}/{group[0].Name}", out aiNote);
             yield return new KiboCardDto(
                 id,
                 group[0].Name,
@@ -300,7 +325,9 @@ public static class KiboArchiveReader
                 $"{dateText} {timeText}",
                 pictures,
                 caughtAt is not null,
-                caughtAt);
+                caughtAt,
+                aiNote is not null ? aiNote.Confirmed : null,
+                aiNote?.Summary);
         }
     }
 

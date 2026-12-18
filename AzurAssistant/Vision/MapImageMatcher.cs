@@ -24,8 +24,10 @@ public sealed record MapImageMatch(double A, double B, double Tx, double Ty, int
 /// <summary>Cached reference SIFT features, ratio filtering and RANSAC reject UI overlays and unrelated images.</summary>
 public sealed class MapImageMatcher : IDisposable
 {
+    private const double GridCellSize = 256.0;
     private readonly Mat _descriptors = new();
     private readonly KeyPoint[] _keypoints;
+    private readonly Dictionary<(int X, int Y), int[]> _spatialGrid = new();
     private readonly BFMatcher _matcher = new(NormTypes.L2);
     private readonly FlannBasedMatcher _index;
     private readonly double _referenceFactor;
@@ -41,6 +43,7 @@ public sealed class MapImageMatcher : IDisposable
             throw new InvalidDataException("地图特征索引尺寸无效：" + Path.GetFileName(featurePath));
         _keypoints = new KeyPoint[count];
         var offset = (_referenceFactor - 1) / 2;
+        var buckets = new Dictionary<(int X, int Y), List<int>>();
         for (var i = 0; i < count; i++)
         {
             var x = reader.ReadSingle(); var y = reader.ReadSingle();
@@ -48,7 +51,11 @@ public sealed class MapImageMatcher : IDisposable
             if (!float.IsFinite(x) || !float.IsFinite(y) || mapX < 0 || mapX >= referenceWidth || mapY < 0 || mapY >= referenceHeight)
                 throw new InvalidDataException("地图特征坐标超出声明的地图尺寸：" + Path.GetFileName(featurePath));
             _keypoints[i] = new(x, y, 1);
+            var cell = ((int)Math.Floor(mapX / GridCellSize), (int)Math.Floor(mapY / GridCellSize));
+            if (!buckets.TryGetValue(cell, out var list)) buckets[cell] = list = [];
+            list.Add(i);
         }
+        foreach (var (cell, list) in buckets) _spatialGrid[cell] = list.ToArray();
         _descriptors.Create(count, 128, MatType.CV_32FC1);
         var bytes = reader.ReadBytes(count * 128 * sizeof(float));
         Marshal.Copy(bytes, 0, _descriptors.Data, bytes.Length);
@@ -105,9 +112,29 @@ public sealed class MapImageMatcher : IDisposable
         var descriptors = query.Descriptors;
         var points = query.Points;
         if (descriptors.Rows < minimumInliers) return null;
-        var indexes = nearReference is { } near ? Enumerable.Range(0, _keypoints.Length)
-            .Where(i => Math.Abs(_keypoints[i].Pt.X * _referenceFactor - near.X) < referenceRadius
-                && Math.Abs(_keypoints[i].Pt.Y * _referenceFactor - near.Y) < referenceRadius).ToArray() : null;
+        int[]? indexes = null;
+        if (nearReference is { } near)
+        {
+            var minCx = (int)Math.Floor((near.X - referenceRadius) / GridCellSize);
+            var maxCx = (int)Math.Floor((near.X + referenceRadius) / GridCellSize);
+            var minCy = (int)Math.Floor((near.Y - referenceRadius) / GridCellSize);
+            var maxCy = (int)Math.Floor((near.Y + referenceRadius) / GridCellSize);
+            var found = new List<int>(256);
+            for (var cy = minCy; cy <= maxCy; cy++)
+            for (var cx = minCx; cx <= maxCx; cx++)
+            {
+                if (!_spatialGrid.TryGetValue((cx, cy), out var cellIndexes)) continue;
+                for (var j = 0; j < cellIndexes.Length; j++)
+                {
+                    var idx = cellIndexes[j];
+                    var pt = _keypoints[idx].Pt;
+                    if (Math.Abs(pt.X * _referenceFactor - near.X) < referenceRadius
+                        && Math.Abs(pt.Y * _referenceFactor - near.Y) < referenceRadius)
+                        found.Add(idx);
+                }
+            }
+            indexes = found.ToArray();
+        }
         using var local = new Mat();
         DMatch[][] pairs;
         if (indexes is not null)

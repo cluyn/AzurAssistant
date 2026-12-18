@@ -42,45 +42,73 @@ public sealed class PpOcrReader(string? modelDirectory = null) : IDisposable
         finally { _gate.Release(); }
     }
 
-    private IReadOnlyList<TextRegion> Read(FrameSnapshot frame, PixelRegion roi, int scale, OcrPreprocessing preprocessing, CancellationToken token)
+    private unsafe IReadOnlyList<TextRegion> Read(FrameSnapshot frame, PixelRegion roi, int scale, OcrPreprocessing preprocessing, CancellationToken token)
     {
         token.ThrowIfCancellationRequested();
         _engine ??= LoadEngine(token);
         var width = checked(roi.Width * scale);
         var height = checked(roi.Height * scale);
         using var bitmap = new SKBitmap(new SKImageInfo(width, height, SKColorType.Bgra8888, SKAlphaType.Opaque));
-        var row = new byte[width * 4];
-        var contrast = preprocessing == OcrPreprocessing.LocalContrast ? EnhanceLocalContrast(frame, roi, token) : null;
-        for (var y = 0; y < height; y++)
+        var dstBase = (byte*)bitmap.GetPixels();
+        var dstStride = bitmap.RowBytes;
+        if (scale == 1 && preprocessing == OcrPreprocessing.Original)
         {
-            token.ThrowIfCancellationRequested();
-            for (var x = 0; x < width; x++)
+            // Fast path: direct row memcpy into SKBitmap with opaque alpha pass (avoids ~630k Span.Slice/CopyTo calls per 1080p panel).
+            var rowBytes = roi.Width * 4;
+            fixed (byte* srcBase = frame.Pixels.Span)
             {
-                frame.Pixels.Span.Slice(((y / scale + roi.Y) * frame.Width + x / scale + roi.X) * 4, 4)
-                    .CopyTo(row.AsSpan(x * 4, 4));
-                if (contrast != null)
+                for (var y = 0; y < height; y++)
                 {
-                    var value = contrast[(y / scale) * roi.Width + x / scale];
-                    row[x * 4] = row[x * 4 + 1] = row[x * 4 + 2] = value;
+                    token.ThrowIfCancellationRequested();
+                    var srcRow = srcBase + ((roi.Y + y) * frame.Width + roi.X) * 4;
+                    var dstRow = dstBase + y * dstStride;
+                    Buffer.MemoryCopy(srcRow, dstRow, dstStride, rowBytes);
+                    for (var i = 3; i < rowBytes; i += 4) dstRow[i] = 255;
                 }
-                else if (preprocessing == OcrPreprocessing.WhiteText)
-                {
-                    var b = row[x * 4]; var g = row[x * 4 + 1]; var r = row[x * 4 + 2];
-                    var minimum = Math.Min(r, Math.Min(g, b)); var maximum = Math.Max(r, Math.Max(g, b));
-                    // White HUD glyphs remain bright and nearly neutral over changing saturated scenery.
-                    var value = (byte)(minimum >= 175 && maximum - minimum <= 60 ? 0 : 255);
-                    row[x * 4] = row[x * 4 + 1] = row[x * 4 + 2] = value;
-                }
-                else if (preprocessing == OcrPreprocessing.RedText)
-                {
-                    var b = row[x * 4]; var g = row[x * 4 + 1]; var r = row[x * 4 + 2];
-                    // Red glyphs over green scenery become bright; neutral glyphs stay mid-gray.
-                    var value = (byte)Math.Clamp(128 + (r - (g + b) / 2.0) * 2, 0, 255);
-                    row[x * 4] = row[x * 4 + 1] = row[x * 4 + 2] = value;
-                }
-                row[x * 4 + 3] = 255;
             }
-            Marshal.Copy(row, 0, bitmap.GetPixels() + y * bitmap.RowBytes, row.Length);
+        }
+        else
+        {
+            var contrast = preprocessing == OcrPreprocessing.LocalContrast ? EnhanceLocalContrast(frame, roi, token) : null;
+            fixed (byte* srcBase = frame.Pixels.Span)
+            {
+                for (var y = 0; y < height; y++)
+                {
+                    token.ThrowIfCancellationRequested();
+                    var srcY = y / scale;
+                    var srcRow = srcBase + (srcY + roi.Y) * frame.Width * 4;
+                    var dstRow = dstBase + y * dstStride;
+                    for (var x = 0; x < width; x++)
+                    {
+                        var srcX = x / scale;
+                        var sp = srcRow + (srcX + roi.X) * 4;
+                        var dp = dstRow + x * 4;
+                        if (contrast != null)
+                        {
+                            var value = contrast[srcY * roi.Width + srcX];
+                            dp[0] = dp[1] = dp[2] = value;
+                        }
+                        else if (preprocessing == OcrPreprocessing.WhiteText)
+                        {
+                            var b = sp[0]; var g = sp[1]; var r = sp[2];
+                            var minimum = Math.Min(r, Math.Min(g, b)); var maximum = Math.Max(r, Math.Max(g, b));
+                            var value = (byte)(minimum >= 175 && maximum - minimum <= 60 ? 0 : 255);
+                            dp[0] = dp[1] = dp[2] = value;
+                        }
+                        else if (preprocessing == OcrPreprocessing.RedText)
+                        {
+                            var b = sp[0]; var g = sp[1]; var r = sp[2];
+                            var value = (byte)Math.Clamp(128 + (r - (g + b) / 2.0) * 2, 0, 255);
+                            dp[0] = dp[1] = dp[2] = value;
+                        }
+                        else
+                        {
+                            dp[0] = sp[0]; dp[1] = sp[1]; dp[2] = sp[2];
+                        }
+                        dp[3] = 255;
+                    }
+                }
+            }
         }
         var result = _engine.Detect(bitmap, Options, token);
         token.ThrowIfCancellationRequested();

@@ -619,6 +619,9 @@
         <CheckBox x:Name="SkipStuckWaypointOption" Style="{StaticResource FeatureOption}" IsChecked="{Binding SkipStuckWaypoint}" Margin="0,0,0,18">
          <StackPanel><TextBlock Text="寻路遇到卡点自动跳过（继续下一点）" FontWeight="SemiBold"/><TextBlock Text="单个点位卡住或超时不中断整条路线，连续卡点或传送受阻自动跳至下一传送区段" TextWrapping="Wrap" Foreground="{DynamicResource Muted}" FontSize="11" Margin="0,5,0,0"/></StackPanel>
         </CheckBox>
+        <CheckBox x:Name="EnableCloudVisionAiOption" Style="{StaticResource FeatureOption}" IsChecked="{Binding EnableCloudVisionAi}" Margin="0,0,0,18">
+         <StackPanel><TextBlock Text="云端 AI 视觉辅助兜底" FontWeight="SemiBold"/><TextBlock Text="{Binding CloudVisionStatusHint}" TextWrapping="Wrap" Foreground="{DynamicResource Muted}" FontSize="11" Margin="0,5,0,0"/></StackPanel>
+        </CheckBox>
         <CheckBox x:Name="RandomInteractionDelayOption" Style="{StaticResource FeatureOption}" IsChecked="{Binding RandomInteractionDelay}" Margin="0,0,0,18">
          <StackPanel><TextBlock Text="随机延迟" FontWeight="SemiBold"/><TextBlock Text="一条龙每次交互前额外等待 0–100 毫秒" Foreground="{DynamicResource Muted}" FontSize="11" Margin="0,5,0,0"/></StackPanel>
         </CheckBox>

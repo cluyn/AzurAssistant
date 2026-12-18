@@ -1,4 +1,6 @@
 using AzurAssistant.Contracts;
+using AzurAssistant.Game.Navigation;
+using AzurAssistant.Vision;
 using System.Runtime.CompilerServices;
 
 namespace AzurAssistant.Game.Ui;
@@ -32,6 +34,7 @@ public sealed class MenuRecovery(IDailyUiRecognizer recognizer, DailyUiTiming? t
         var pace = timing ?? DailyUiTiming.Default with { StepTimeout = TimeSpan.FromSeconds(5) };
         var endpoint = new EndpointRecognizer(recognizer, acceptHomeCenter);
         var presses = 0;
+        var aiAttempts = 0;
         var confirm = acceptHomeCenter ? "确认大世界、主菜单或家园中枢" : "确认大世界或主菜单";
         DailyPage[] pages = acceptHomeCenter
             ? [DailyPage.World, DailyPage.Menu, DailyPage.HomeCenter, DailyPage.Unknown]
@@ -53,6 +56,50 @@ public sealed class MenuRecovery(IDailyUiRecognizer recognizer, DailyUiTiming? t
                     var message = presses == 0 ? $"已确认{page}" : $"已恢复到{page}（{presses}/5）";
                     if (presses > 0) context.Log(message);
                     return new(true, message);
+                }
+                if ((presses == 2 || presses == 5) && aiAttempts < 2 && CloudVisionAdvisor.Shared.IsAvailable(context))
+                {
+                    aiAttempts++;
+                    var advice = await CloudVisionAdvisor.Shared.AdvisePopupRecoveryAsync(current.Frame, acceptHomeCenter, token, context);
+                    if (advice is { Action: "click", ClickPoint: { } clickPoint })
+                    {
+                        context.Log($"AI 视觉识别到未知弹窗（{advice.ModelUsed}）：{advice.Reason}，尝试安全点击 ({clickPoint.X}, {clickPoint.Y})");
+                        try
+                        {
+                            var clickFrame = NavigationSession.Fresh(current.Frame) && context.Execution.IsObservationCurrent(current.Frame)
+                                ? current.Frame
+                                : await context.Frames.ReadForInputCheckAsync(current.Frame.SystemTimestamp, token) ?? current.Frame;
+                            await context.Input.ClickAsync(clickFrame, clickPoint, token);
+                        }
+                        catch (ObservationInvalidatedException) { continue; }
+                        finally { context.Input.ReleaseAll(); }
+                        await context.Execution.DelayAsync(TimeSpan.FromMilliseconds(380), token);
+                        continue;
+                    }
+                    if (presses == 5 && advice is { Action: "press_escape" })
+                    {
+                        context.Log($"AI 视觉建议再按一次 Esc 退出（{advice.ModelUsed}）：{advice.Reason}");
+                        try
+                        {
+                            var escFrame = NavigationSession.Fresh(current.Frame) && context.Execution.IsObservationCurrent(current.Frame)
+                                ? current.Frame
+                                : await context.Frames.ReadForInputCheckAsync(current.Frame.SystemTimestamp, token) ?? current.Frame;
+                            await context.Input.PressKeyAsync(escFrame, GameKey.Escape, token);
+                        }
+                        catch (ObservationInvalidatedException) { }
+                        finally { context.Input.ReleaseAll(); }
+                        await context.Execution.DelayAsync(TimeSpan.FromMilliseconds(350), token);
+                        var finalNav = new UiNavigator(context, endpoint, pace);
+                        var afterAi = await finalNav.WaitAsync(confirm, token, null, pages);
+                        if (IsRecovered(afterAi.Ui.Page, acceptHomeCenter))
+                        {
+                            var page = afterAi.Ui.Page == DailyPage.World ? "大世界"
+                                : afterAi.Ui.Page == DailyPage.Menu ? "主菜单" : "家园中枢";
+                            var msg = $"AI 视觉辅助恢复到{page}";
+                            context.Log(msg);
+                            return new(true, msg);
+                        }
+                    }
                 }
                 if (presses == 5)
                 {

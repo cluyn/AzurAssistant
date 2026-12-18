@@ -135,6 +135,7 @@ public sealed record AssistantSettings : DailyTaskSettings
     public string ProtectedMirrorKey { get; init; } = "";
     public bool AutoRunDaily { get; init; }
     public bool SmoothHumanizedMode { get; init; } = true;
+    public bool EnableCloudVisionAi { get; init; } = true;
     public bool RandomInteractionDelay { get; init; }
     public bool LowPerformanceMode { get; init; }
     public bool ShowPreview { get; init; } = true;

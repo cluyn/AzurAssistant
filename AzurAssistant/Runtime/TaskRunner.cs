@@ -7,7 +7,7 @@ public sealed record TaskRunOptions(TimeSpan? Timeout, Func<CancellationToken, T
     bool RequiresGameInput = true, ResponseTiming? ResponseTiming = null,
     Func<TaskExecution, IGameInput, CancellationToken, Task>? PrepareWithExecutionAsync = null, bool RecoverForeground = false,
     TimeSpan? MinimumClickInterval = null, TimeSpan? CaptureInterval = null, bool RandomInteractionDelay = false,
-    bool SmoothHumanizedMode = true);
+    bool SmoothHumanizedMode = true, bool EnableCloudVisionAi = true);
 
 public sealed class TaskRunner(CapturePreviewService preview, InputCoordinator input, DailyLogStore log,
     IFailureScreenshotStore? failureScreenshots = null, FrameInterruptionPolicy? frameInterruption = null)
@@ -174,7 +174,7 @@ public sealed class TaskRunner(CapturePreviewService preview, InputCoordinator i
                 await execution.WaitAsync(token);
                 var frames = new ExecutionFrameFeed(preview, execution, interruption);
                 var context = new TaskContext(frames, session.Lease, message => log.Write(message), failures, execution)
-                { SmoothHumanizedMode = options.SmoothHumanizedMode, StopRequest = (message, afterStop) => SignalStop(session, message, afterStop), Diagnostic = log.WriteDiagnostic };
+                { SmoothHumanizedMode = options.SmoothHumanizedMode, EnableCloudVisionAi = options.EnableCloudVisionAi, StopRequest = (message, afterStop) => SignalStop(session, message, afterStop), Diagnostic = log.WriteDiagnostic };
                 taskResult = await Task.Run(() => task.ExecuteAsync(context.ForTask(task.Name), token), token);
             }
             catch (Exception ex) { taskError = ex; }

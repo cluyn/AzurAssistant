@@ -15,6 +15,7 @@ namespace AzurAssistant.Platform;
 public sealed class WindowsGraphicsFrameSource : IFrameSource
 {
     private static readonly TimeSpan ReadTimeout = TimeSpan.FromSeconds(10);
+    private static readonly TimeSpan StalePoolFrameAge = TimeSpan.FromMilliseconds(85);
     private readonly GameWindow _window;
     private readonly Action<string>? _log;
     private IDirect3DDevice? _device;
@@ -92,7 +93,7 @@ public sealed class WindowsGraphicsFrameSource : IFrameSource
                     _recreate = false;
                 }
                 stage = "等待帧池新帧";
-                using var frame = TakeLatestFrame();
+                using var frame = await TakeFreshLatestFrameAsync(timeout.Token).ConfigureAwait(false);
                 if (frame is null) { await Task.Delay(5, timeout.Token); continue; }
                 received++;
                 var content = frame.ContentSize;
@@ -168,6 +169,32 @@ public sealed class WindowsGraphicsFrameSource : IFrameSource
     }
 
     internal static TimeSpan SystemNow => TimeSpan.FromSeconds((double)Stopwatch.GetTimestamp() / Stopwatch.Frequency);
+
+    private async Task<Direct3D11CaptureFrame?> TakeFreshLatestFrameAsync(CancellationToken token)
+    {
+        var latest = TakeLatestFrame();
+        if (latest is null) return null;
+        // WGC's 2-slot pool fills immediately while CapturePreviewService sleeps between intervals,
+        // leaving frames 150-300ms old. Keep 'latest' as a safe fallback for static screens while
+        // giving WGC up to ~18ms to deliver a live frame into the newly freed pool slot.
+        if (SystemNow - latest.SystemRelativeTime <= StalePoolFrameAge) return latest;
+        try
+        {
+            for (var attempt = 0; attempt < 3; attempt++)
+            {
+                await Task.Delay(6, token).ConfigureAwait(false);
+                var newer = TakeLatestFrame();
+                if (newer is not null)
+                {
+                    latest.Dispose();
+                    latest = newer;
+                    if (SystemNow - latest.SystemRelativeTime <= StalePoolFrameAge) break;
+                }
+            }
+            return latest;
+        }
+        catch { latest.Dispose(); throw; }
+    }
 
     private Direct3D11CaptureFrame? TakeLatestFrame()
     {

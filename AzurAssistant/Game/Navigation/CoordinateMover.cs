@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using AzurAssistant.Contracts;
+using AzurAssistant.Vision;
 
 namespace AzurAssistant.Game.Navigation;
 
@@ -475,6 +476,7 @@ public sealed class CoordinateMover(TaskContext context, NavigationSession sessi
         var shortStepsWithoutProgress = 0;
         var stalledRecoveries = 0;
         var triedMapStep = false;
+        var aiStuckAttempted = false;
         var recoveryDistance = current.Position.DistanceTo(target);
         for (var step = 0; step < 60; step++)
         {
@@ -851,8 +853,80 @@ public sealed class CoordinateMover(TaskContext context, NavigationSession sessi
                 if (current.Position is { } afterInvalidated && afterInvalidated.SameMap(target))
                     CheckProgressStall(afterInvalidated.DistanceTo(target));
             }
+            catch (WaypointStuckException) when (!aiStuckAttempted && CloudVisionAdvisor.Shared.IsAvailable(context))
+            {
+                aiStuckAttempted = true;
+                ReleaseCarriedHold();
+                context.Input.ReleaseAll();
+                var recovered = await TryAiStuckRecoveryAsync(current, token);
+                if (!recovered) throw;
+                // Give at most 12 seconds after a single AI-assisted evasion/dismissal to prove real progress.
+                lastProgressAt = context.Execution.Elapsed - TimeSpan.FromSeconds(16);
+                stalledRecoveries = 0;
+                obstacle = new ObstacleAttempts();
+                motion = null;
+                turns = stalledCalibrationSteps = 0;
+                retryCalibration = false;
+                try { current = await LocateAsync("AI 脱困后重新定位", token, 150); }
+                catch (NavigationException) { throw; }
+            }
         }
         throw new WaypointStuckException("移动调整次数达到上限，尚未到达目标。");
+    }
+
+    private async Task<bool> TryAiStuckRecoveryAsync(NavigationObservation reference, CancellationToken token)
+    {
+        try
+        {
+            using var readBudget = context.Execution.CreateDeadline(token);
+            readBudget.CancelAfter(TimeSpan.FromSeconds(3));
+            var fresh = await context.Frames.ReadForInputCheckAsync(Stopwatch.GetElapsedTime(0), readBudget.Token)
+                ?? reference.Frame;
+            var advice = await CloudVisionAdvisor.Shared.AdviseStuckRecoveryAsync(fresh, session.Flying, token, context);
+            if (advice is null || advice.Action == "skip")
+            {
+                if (advice is not null)
+                    context.Log($"AI 视觉研判卡点不可直接绕过（{advice.ModelUsed}）：{advice.Reason}，按跳过流程继续");
+                return false;
+            }
+            var actFrame = NavigationSession.Fresh(fresh) && context.Execution.IsObservationCurrent(fresh)
+                ? fresh
+                : await context.Frames.ReadForInputCheckAsync(fresh.SystemTimestamp, readBudget.Token) ?? fresh;
+            switch (advice.Action)
+            {
+                case "dismiss_ui" when advice.ClickPoint is { } pt:
+                    context.Log($"AI 视觉发现遮挡界面（{advice.ModelUsed}）：{advice.Reason}，尝试安全关闭 ({pt.X}, {pt.Y})");
+                    await context.Input.ClickAsync(actFrame, pt, token);
+                    await context.Execution.DelayAsync(TimeSpan.FromMilliseconds(350), token);
+                    return true;
+                case "press_escape":
+                    context.Log($"AI 视觉发现异常界面（{advice.ModelUsed}）：{advice.Reason}，尝试按 Esc 关闭");
+                    await context.Input.PressKeyAsync(actFrame, GameKey.Escape, token);
+                    await context.Execution.DelayAsync(TimeSpan.FromMilliseconds(350), token);
+                    return true;
+                case "strafe_left":
+                    context.Log($"AI 视觉建议向左横移绕障（{advice.ModelUsed}）：{advice.Reason}");
+                    await context.Input.HoldKeyAsync(actFrame, GameKey.Left, TimeSpan.FromMilliseconds(450), token);
+                    return true;
+                case "strafe_right":
+                    context.Log($"AI 视觉建议向右横移绕障（{advice.ModelUsed}）：{advice.Reason}");
+                    await context.Input.HoldKeyAsync(actFrame, GameKey.Right, TimeSpan.FromMilliseconds(450), token);
+                    return true;
+                case "ascend":
+                    context.Log($"AI 视觉建议拉高/跳跃越障（{advice.ModelUsed}）：{advice.Reason}");
+                    using (await context.Input.BeginKeyHoldAsync(actFrame, GameKey.Jump, token))
+                        await context.Execution.DelayAsync(TimeSpan.FromMilliseconds(550), token);
+                    return true;
+                default:
+                    return false;
+            }
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }
+        catch (Exception ex)
+        {
+            context.Log($"AI 卡点脱困未执行：{ex.Message}");
+            return false;
+        }
     }
 
     private async Task<NavigationObservation> StepOverAsync(NavigationObservation blocked, MapPosition target, ObstacleAttempts obstacle,
@@ -1618,10 +1692,11 @@ public sealed class CoordinateMover(TaskContext context, NavigationSession sessi
             async Task<NavigationObservation> ReadFlightAsync(FrameSnapshot sample, CancellationToken ct)
             {
                 flightAttempts++;
+                postMatchAgeMs = null;
                 var attemptNow = Stopwatch.GetElapsedTime(0);
-                // P0-5: If this sample is already >420ms old before terrain matching, peek once (<=35ms)
-                // for a strictly newer same-viewport frame so we don't spend ~170ms matching a frame destined to expire.
-                if (context.SmoothHumanizedMode && NavigationSession.Age(sample).TotalMilliseconds > 420)
+                // P0-5: If this sample is already >340ms old before terrain matching, peek once (<=35ms)
+                // for a strictly newer same-viewport frame so we don't spend ~150ms matching a frame destined to expire.
+                if (context.SmoothHumanizedMode && NavigationSession.Age(sample).TotalMilliseconds > 340)
                 {
                     using var peekCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
                     peekCts.CancelAfter(35);

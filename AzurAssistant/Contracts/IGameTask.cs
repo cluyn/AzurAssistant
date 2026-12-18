@@ -36,6 +36,7 @@ public sealed record TaskContext(IFrameFeed Frames, IGameInput Input, Action<str
 {
     public TaskExecution Execution => ExecutionControl ?? TaskExecution.Uncontrolled;
     public bool SmoothHumanizedMode { get; init; } = true;
+    public bool EnableCloudVisionAi { get; init; } = true;
     internal Action<string>? Diagnostic { get; init; }
     internal Func<string, Action?, bool>? StopRequest { get; init; }
     internal bool RequestStop(string message, Action? afterStop = null) => StopRequest?.Invoke(message, afterStop) == true;

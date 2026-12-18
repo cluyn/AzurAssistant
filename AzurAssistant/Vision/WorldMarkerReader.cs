@@ -7,28 +7,34 @@ namespace AzurAssistant.Vision;
 /// <summary>Count distinct world markers in a normalized game frame; distances and names are outside the templates.</summary>
 internal sealed class WorldMarkerReader : IDisposable
 {
-    private readonly Mat[] _egg;
-    private readonly Mat[] _kibo;
-    private readonly Mat[] _kiboCores;
+    private readonly (Mat Full, Mat Half)[] _egg;
+    private readonly (Mat Full, Mat Half)[] _kibo;
+    private readonly (Mat Full, Mat Half)[] _kiboCores;
     public WorldMarkerReader(bool eggs, bool kibo)
     {
         var directory = Path.Combine(AppContext.BaseDirectory, "assets", "route-actions");
-        _egg = eggs ? [Load("egg"), Load("egg-alternate")] : [];
-        _kibo = kibo ? [Load("kibo"), Load("kibo-alternate"), Load("kibo-bright-alternate")] : [];
+        _egg = eggs ? [LoadPair("egg"), LoadPair("egg-alternate")] : [];
+        _kibo = kibo ? [LoadPair("kibo"), LoadPair("kibo-alternate"), LoadPair("kibo-bright-alternate")] : [];
         _kiboCores = kibo ? new[] { .70, .85, 1.0, 1.15, 1.30 }.Select(CoreAtScale).ToArray() : [];
-        Mat CoreAtScale(double scale)
+        (Mat Full, Mat Half) CoreAtScale(double scale)
         {
             using var resized = new Mat();
-            Cv2.Resize(_kibo[^1], resized, default, scale, scale, InterpolationFlags.Linear);
+            Cv2.Resize(_kibo[^1].Full, resized, default, scale, scale, InterpolationFlags.Linear);
             int dx = (int)Math.Round(resized.Width * .17), dy = (int)Math.Round(resized.Height * .18);
             using var core = new Mat(resized, new Rect(dx, dy, resized.Width - 2 * dx, resized.Height - 2 * dy));
-            return core.Clone();
+            return MakePair(core.Clone());
         }
-        Mat Load(string name)
+        (Mat Full, Mat Half) LoadPair(string name)
         {
             var result = Cv2.ImDecode(File.ReadAllBytes(Path.Combine(directory, $"marker-{name}.png")), ImreadModes.Color);
             if (result.Empty()) { result.Dispose(); throw new InvalidDataException("特殊标记素材无法读取。"); }
-            return result;
+            return MakePair(result);
+        }
+        static (Mat Full, Mat Half) MakePair(Mat full)
+        {
+            var half = new Mat();
+            Cv2.Resize(full, half, new Size(full.Width / 2, full.Height / 2), interpolation: InterpolationFlags.Area);
+            return (full, half);
         }
     }
     public unsafe (int Eggs, int Kibo) Count(FrameSnapshot frame)
@@ -39,51 +45,70 @@ internal sealed class WorldMarkerReader : IDisposable
             using var small = new Mat();
             using var bgr = new Mat();
             Cv2.CvtColor(raw, bgr, ColorConversionCodes.BGRA2BGR);
-            using var full = new Mat();
-            Cv2.Resize(bgr, full, new Size(1920, 1080), interpolation: InterpolationFlags.Linear);
-            Cv2.Resize(full, small, new Size(full.Width / 2, full.Height / 2), interpolation: InterpolationFlags.Area);
-            var eggCenters = new List<Point>();
-            var kiboCenters = new List<Point>();
-            CountOne(_egg, eggCenters);
-            CountOne(_kibo, kiboCenters);
-            CountOne(_kiboCores, kiboCenters, core: true);
-            return (eggCenters.Count, kiboCenters.Count);
-
-            void CountOne(Mat[] samples, List<Point> centers, bool core = false)
+            Mat full;
+            Mat? resizedFull = null;
+            if (frame.Width == 1920 && frame.Height == 1080)
             {
-                foreach (var scaled in samples)
+                full = bgr;
+            }
+            else
+            {
+                resizedFull = new Mat();
+                Cv2.Resize(bgr, resizedFull, new Size(1920, 1080), interpolation: InterpolationFlags.Linear);
+                full = resizedFull;
+            }
+            try
+            {
+                Cv2.Resize(full, small, new Size(full.Width / 2, full.Height / 2), interpolation: InterpolationFlags.Area);
+                var eggCenters = new List<Point>();
+                var kiboCenters = new List<Point>();
+                CountOne(_egg, eggCenters);
+                CountOne(_kibo, kiboCenters);
+                CountOne(_kiboCores, kiboCenters, core: true);
+                return (eggCenters.Count, kiboCenters.Count);
+
+                void CountOne((Mat Full, Mat Half)[] samples, List<Point> centers, bool core = false)
                 {
-                    using var reduced = new Mat();
-                    Cv2.Resize(scaled, reduced, new Size(scaled.Width / 2, scaled.Height / 2), interpolation: InterpolationFlags.Area);
-                    using var scores = new Mat();
-                    Cv2.MatchTemplate(small, reduced, scores, TemplateMatchModes.CCoeffNormed);
-                    for (var i = 0; i < (core ? 12 : 24); i++)
+                    foreach (var (scaled, reduced) in samples)
                     {
-                        Cv2.MinMaxLoc(scores, out _, out var score, out _, out var at);
-                        if (score < (core ? .67 : .63)) break;
-                        var search = new Rect(at.X * 2 - 5, at.Y * 2 - 5, scaled.Width + 10, scaled.Height + 10)
-                            .Intersect(new Rect(0, 0, full.Width, full.Height));
-                        if (search.Width >= scaled.Width && search.Height >= scaled.Height)
+                        using var scores = new Mat();
+                        Cv2.MatchTemplate(small, reduced, scores, TemplateMatchModes.CCoeffNormed);
+                        for (var i = 0; i < (core ? 12 : 24); i++)
                         {
-                            using var region = new Mat(full, search);
-                            using var confirm = new Mat();
-                            Cv2.MatchTemplate(region, scaled, confirm, TemplateMatchModes.CCoeffNormed);
-                            Cv2.MinMaxLoc(confirm, out _, out var verified, out _, out var offset);
-                            var center = new Point(search.X + offset.X + scaled.Width / 2, search.Y + offset.Y + scaled.Height / 2);
-                            if (verified >= (core ? .77 : .83) && centers.All(p => p.DistanceTo(center) > 15))
+                            Cv2.MinMaxLoc(scores, out _, out var score, out _, out var at);
+                            if (score < (core ? .67 : .63)) break;
+                            var search = new Rect(at.X * 2 - 5, at.Y * 2 - 5, scaled.Width + 10, scaled.Height + 10)
+                                .Intersect(new Rect(0, 0, full.Width, full.Height));
+                            if (search.Width >= scaled.Width && search.Height >= scaled.Height)
                             {
-                                using var patch = new Mat(region, new Rect(offset, scaled.Size()));
-                                // The core excludes the animated outline; absolute color rejects similar monochrome shapes.
-                                if (!core || Cv2.Norm(patch, scaled, NormTypes.L2) <= 34 * Math.Sqrt(scaled.Total() * 3))
-                                    centers.Add(center);
+                                using var region = new Mat(full, search);
+                                using var confirm = new Mat();
+                                Cv2.MatchTemplate(region, scaled, confirm, TemplateMatchModes.CCoeffNormed);
+                                Cv2.MinMaxLoc(confirm, out _, out var verified, out _, out var offset);
+                                var center = new Point(search.X + offset.X + scaled.Width / 2, search.Y + offset.Y + scaled.Height / 2);
+                                if (verified >= (core ? .77 : .83) && centers.All(p => p.DistanceTo(center) > 15))
+                                {
+                                    using var patch = new Mat(region, new Rect(offset, scaled.Size()));
+                                    // The core excludes the animated outline; absolute color rejects similar monochrome shapes.
+                                    if (!core || Cv2.Norm(patch, scaled, NormTypes.L2) <= 34 * Math.Sqrt(scaled.Total() * 3))
+                                        centers.Add(center);
+                                }
                             }
+                            Cv2.Rectangle(scores, new Rect(at.X - reduced.Width, at.Y - reduced.Height,
+                                2 * reduced.Width + 1, 2 * reduced.Height + 1), Scalar.All(-1), -1);
                         }
-                        Cv2.Rectangle(scores, new Rect(at.X - reduced.Width, at.Y - reduced.Height,
-                            2 * reduced.Width + 1, 2 * reduced.Height + 1), Scalar.All(-1), -1);
                     }
                 }
             }
+            finally { resizedFull?.Dispose(); }
         }
     }
-    public void Dispose() { foreach (var sample in _egg.Concat(_kibo).Concat(_kiboCores)) sample.Dispose(); }
+    public void Dispose()
+    {
+        foreach (var (full, half) in _egg.Concat(_kibo).Concat(_kiboCores))
+        {
+            full.Dispose();
+            half.Dispose();
+        }
+    }
 }

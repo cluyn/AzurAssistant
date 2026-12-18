@@ -95,7 +95,9 @@ internal sealed class RouteMarkers(bool eggs, bool kibo, string? logDirectory,
     private static Pictures SaveWorldIn(string root, RouteMarkerFound found)
     {
         var clock = found.Detected.CapturedAt.ToLocalTime();
-        var folder = Path.Combine(root, "特殊标记", clock.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture));
+        var dateFolder = clock.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+        var markerRoot = Path.Combine(root, "特殊标记");
+        var folder = Path.Combine(markerRoot, dateFolder);
         Directory.CreateDirectory(folder);
         var stems = new List<string>(2);
         var image = Encode(found.Detected);
@@ -104,6 +106,21 @@ internal sealed class RouteMarkers(bool eggs, bool kibo, string? logDirectory,
             var stem = Reserve(folder, kind);
             SaveImage(image, folder, stem, clock, isMap: false);
             stems.Add(stem);
+            if (kind == "特殊奇波" && CloudVisionAdvisor.Shared.IsAvailable())
+            {
+                var capturedFrame = found.Detected;
+                var savedStem = stem;
+                _ = Task.Run(async () =>
+                {
+                    try
+                    {
+                        var result = await CloudVisionAdvisor.Shared.InspectSpecialKiboAsync(capturedFrame, CancellationToken.None).ConfigureAwait(false);
+                        if (result is not null)
+                            KiboAiNoteStore.Save(markerRoot, dateFolder, savedStem, result);
+                    }
+                    catch { }
+                });
+            }
         }
         return new(folder, stems.ToArray());
     }
@@ -431,6 +448,64 @@ internal sealed class RouteMarkers(bool eggs, bool kibo, string? logDirectory,
 
             if (lastAction == PinPanelAction.None && lastAfterFrame is not null)
             {
+                // Cloud Vision AI fallback: only invoked when local OCR failed to identify the pin creation panel.
+                if (CloudVisionAdvisor.Shared.IsAvailable(context))
+                {
+                    var aiAdvice = await CloudVisionAdvisor.Shared.AdviseMapPinPanelAsync(lastAfterFrame, token, context);
+                    if (aiAdvice is { Panel: "pin_create", CreateButton: { } aiCreate })
+                    {
+                        context.Log($"OCR 未识别标点按钮，启用 AI 视觉兜底（{aiAdvice.ModelUsed}）：{aiAdvice.Reason}");
+                        var aiFrame = lastAfterFrame;
+                        var aiIcon = aiAdvice.KiboIcon ?? KiboPinIconPoint;
+                        aiFrame = await ClickWithRefreshAsync(aiFrame, aiIcon, allowRetryOnInvalidation: true);
+                        await context.Execution.DelayAsync(TimeSpan.FromMilliseconds(140), token);
+                        var aiNeedsRecheck = false;
+                        for (var createAttempt = 0; createAttempt < 2 && !createSent; createAttempt++)
+                        {
+                            if (aiNeedsRecheck || !NavigationSession.Fresh(aiFrame) || !context.Execution.IsObservationCurrent(aiFrame))
+                            {
+                                aiFrame = await ReadFreshMapFrameAsync(context, aiFrame, token);
+                                var recheck = await CloudVisionAdvisor.Shared.AdviseMapPinPanelAsync(aiFrame, token, context);
+                                if (recheck is not { Panel: "pin_create", CreateButton: { } verifiedCreate })
+                                {
+                                    context.Log($"AI 视觉复核发现标点面板已变化（{recheck?.Reason ?? "无响应"}），停止点击");
+                                    await PressEscapeSafeAsync(context, aiFrame, token);
+                                    return;
+                                }
+                                aiCreate = verifiedCreate;
+                                aiNeedsRecheck = false;
+                            }
+                            try
+                            {
+                                await context.Input.ClickAsync(aiFrame, aiCreate, token);
+                                createSent = true;
+                            }
+                            catch (ObservationInvalidatedException) when (createAttempt == 0)
+                            {
+                                aiNeedsRecheck = true;
+                            }
+                        }
+                        if (createSent)
+                        {
+                            await context.Execution.DelayAsync(TimeSpan.FromMilliseconds(260), token);
+                            context.Log($"已通过 AI 视觉兜底在特殊奇波位置创建奇波地图标记（{aiAdvice.ModelUsed}）");
+                            return;
+                        }
+                    }
+                    else if (aiAdvice is { Panel: "limit_reached" })
+                    {
+                        context.Log($"AI 视觉确认地图标记已达上限（{aiAdvice.Reason}），跳过自动标点");
+                        await PressEscapeSafeAsync(context, lastAfterFrame, token);
+                        return;
+                    }
+                    else if (aiAdvice is { Panel: "teleport" or "existing_pin" })
+                    {
+                        context.Log($"AI 视觉确认命中非创建面板（{aiAdvice.Panel}：{aiAdvice.Reason}），取消本次自动标点");
+                        await PressEscapeSafeAsync(context, lastAfterFrame, token);
+                        return;
+                    }
+                }
+
                 if (Interlocked.Exchange(ref _savedAutoPinDiag, 1) == 0 && SaveAutoPinDiagnostic(lastAfterFrame))
                     context.Log("已尝试在地图标点但未检测到确认按钮（已保存诊断截图 auto-pin-diag.png，不影响继续扫图）");
                 else

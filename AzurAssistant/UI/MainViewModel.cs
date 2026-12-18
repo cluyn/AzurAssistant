@@ -488,6 +488,8 @@ public sealed partial class MainViewModel(CapturePreviewService preview, DailyLo
     public bool AutoRunDaily { get => Settings.AutoRunDaily; set => SaveSettings(Settings with { AutoRunDaily = value }); }
     public bool SmoothHumanizedMode { get => Settings.SmoothHumanizedMode; set => SaveSettings(Settings with { SmoothHumanizedMode = value }); }
     public bool SkipStuckWaypoint { get => Settings.SkipStuckWaypoint; set => SaveSettings(Settings with { SkipStuckWaypoint = value }); }
+    public bool EnableCloudVisionAi { get => Settings.EnableCloudVisionAi; set { if (SaveSettings(Settings with { EnableCloudVisionAi = value })) Notify(nameof(CloudVisionStatusHint)); } }
+    public string CloudVisionStatusHint => $"仅在异常弹窗、卡点绕障、标点兜底与奇波异步复核时调用（平时 0 延迟） · {AzurAssistant.Vision.CloudVisionAdvisor.Shared.StatusSummary}";
     public bool RandomInteractionDelay { get => Settings.RandomInteractionDelay; set => SaveSettings(Settings with { RandomInteractionDelay = value }); }
     public bool LowPerformanceMode { get => Settings.LowPerformanceMode; set => SaveSettings(Settings with { LowPerformanceMode = value }); }
     public bool DarkMode

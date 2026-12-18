@@ -638,6 +638,23 @@ input {
   color: var(--accent);
 }
 
+.badge-ai {
+  font-size: 11px;
+  font-weight: 700;
+  padding: 2px 7px;
+  border-radius: 999px;
+}
+
+.badge-ai.is-ok {
+  background: var(--caught-bg);
+  color: var(--caught-text);
+}
+
+.badge-ai.is-warn {
+  background: color-mix(in srgb, #f59e0b 18%, transparent);
+  color: #b45309;
+}
+
 .card-time {
   font-size: 12px;
   color: var(--muted);
